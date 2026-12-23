@@ -1,0 +1,401 @@
+//! `@NoGC` narrowphase geometry: Circle/Circle, AABB/AABB, Circle/AABB,
+//! Circle/Convex-Polygon, and convex Polygon-Polygon SAT (including AABB-Polygon).
+//!
+//! Every returned `Collision` with `hit == true` has a finite unit `normal`
+//! pointing from shape A to shape B and `penetration > 0`. Coincident centers
+//! use the deterministic fallback normal `(1, 0)`; no kernel divides by zero.
+
+import core.math
+import vecmath
+
+const INF: F64 = 1e300
+const FALLBACK_AXIS_X: F64 = 1.0
+const FALLBACK_AXIS_Y: F64 = 0.0
+
+@NoGC
+fun NoHit() -> Collision {
+	Collision{ hit: false; normal: vecmath.Vec2.Zero(); penetration: 0.0 }
+}
+
+@NoGC
+fun UnitOrFallback(x: F64, y: F64) -> vecmath.Vec2 {
+	let v = vecmath.Vec2.New(x, y).Normalize()
+	if !math.IsFinite(v.x) || !math.IsFinite(v.y) {
+		return vecmath.Vec2.New(FALLBACK_AXIS_X, FALLBACK_AXIS_Y)
+	}
+	if v.x == 0.0 && v.y == 0.0 {
+		return vecmath.Vec2.New(FALLBACK_AXIS_X, FALLBACK_AXIS_Y)
+	}
+	v
+}
+
+@NoGC
+fun FlipCollision(c: Collision) -> Collision {
+	if !c.hit { return c }
+	Collision{
+		hit: true
+		normal: vecmath.Vec2.New(-c.normal.x, -c.normal.y)
+		penetration: c.penetration
+	}
+}
+
+/// Returns the world-space axis-aligned bounding box of `shape` translated by `pos`.
+@NoGC
+pub fun ShapeAabb(pos: vecmath.Vec2, shape: Shape) -> vecmath.Aabb2 {
+	match shape {
+		.Circle{ radius } => {
+			vecmath.Aabb2.New(vecmath.Vec2.New(pos.x - radius, pos.y - radius), vecmath.Vec2.New(pos.x + radius, pos.y + radius))
+		}
+		.Aabb{ halfX; halfY } => {
+			vecmath.Aabb2.New(vecmath.Vec2.New(pos.x - halfX, pos.y - halfY), vecmath.Vec2.New(pos.x + halfX, pos.y + halfY))
+		}
+		.Polygon{ verts } => {
+			let n = verts.Len()
+			if n <= 0 { return vecmath.Aabb2.New(pos, pos) }
+			let first = verts[0]
+			var minX = pos.x + first.x
+			var maxX = minX
+			var minY = pos.y + first.y
+			var maxY = minY
+			var i = 1
+			for i < n {
+				let x = pos.x + verts[i].x
+				let y = pos.y + verts[i].y
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+				i += 1
+			}
+			vecmath.Aabb2.New(vecmath.Vec2.New(minX, minY), vecmath.Vec2.New(maxX, maxY))
+		}
+	}
+}
+
+@NoGC
+fun CircleCircle(ca: vecmath.Vec2, ra: F64, cb: vecmath.Vec2, rb: F64) -> Collision {
+	let dx = cb.x - ca.x
+	let dy = cb.y - ca.y
+	let rsum = ra + rb
+	let distSq = dx * dx + dy * dy
+	if !(distSq < rsum * rsum) { return NoHit() }
+	if !(distSq > 0.0) {
+		return Collision{
+			hit: true
+			normal: vecmath.Vec2.New(FALLBACK_AXIS_X, FALLBACK_AXIS_Y)
+			penetration: rsum
+		}
+	}
+	let dist = math.Sqrt(distSq)
+	if !math.IsFinite(dist) || !(dist > 0.0) {
+		return Collision{
+			hit: true
+			normal: vecmath.Vec2.New(FALLBACK_AXIS_X, FALLBACK_AXIS_Y)
+			penetration: rsum
+		}
+	}
+	let normal = UnitOrFallback(dx / dist, dy / dist)
+	Collision{ hit: true; normal: normal; penetration: rsum - dist }
+}
+
+@NoGC
+fun AabbAabb(pa: vecmath.Vec2, hax: F64, hay: F64, pb: vecmath.Vec2, hbx: F64, hby: F64) -> Collision {
+	let dx = pb.x - pa.x
+	let dy = pb.y - pa.y
+	let ox = hax + hbx - math.Abs(dx)
+	let oy = hay + hby - math.Abs(dy)
+	if !(ox > 0.0) || !(oy > 0.0) { return NoHit() }
+	if ox < oy {
+		let sx = if dx < 0.0 { -1.0 } else { 1.0 }
+		return Collision{ hit: true; normal: vecmath.Vec2.New(sx, 0.0); penetration: ox }
+	}
+	if oy < ox {
+		let sy = if dy < 0.0 { -1.0 } else { 1.0 }
+		return Collision{ hit: true; normal: vecmath.Vec2.New(0.0, sy); penetration: oy }
+	}
+	// Equal overlap: deterministic preference order x, then y, then (1, 0).
+	if dx != 0.0 {
+		let sx = if dx < 0.0 { -1.0 } else { 1.0 }
+		return Collision{ hit: true; normal: vecmath.Vec2.New(sx, 0.0); penetration: ox }
+	}
+	if dy != 0.0 {
+		let sy = if dy < 0.0 { -1.0 } else { 1.0 }
+		return Collision{ hit: true; normal: vecmath.Vec2.New(0.0, sy); penetration: oy }
+	}
+	Collision{
+		hit: true
+		normal: vecmath.Vec2.New(FALLBACK_AXIS_X, FALLBACK_AXIS_Y)
+		penetration: ox
+	}
+}
+
+@NoGC
+fun CircleAabb(c: vecmath.Vec2, r: F64, bc: vecmath.Vec2, hx: F64, hy: F64) -> Collision {
+	let rx = c.x - bc.x
+	let ry = c.y - bc.y
+	let qx = math.Clamp(rx, -hx, hx)
+	let qy = math.Clamp(ry, -hy, hy)
+	let dx = rx - qx
+	let dy = ry - qy
+	let distSq = dx * dx + dy * dy
+	if distSq > 0.0 {
+		if !(distSq < r * r) { return NoHit() }
+		let dist = math.Sqrt(distSq)
+		if !math.IsFinite(dist) || !(dist > 0.0) { return NoHit() }
+		// Normal points from circle A toward the closest point on box B.
+		let normal = UnitOrFallback(-dx / dist, -dy / dist)
+		return Collision{ hit: true; normal: normal; penetration: r - dist }
+	}
+	// Circle center is inside or exactly on the box boundary: resolve via nearest face.
+	let faceX = hx - math.Abs(rx)
+	let faceY = hy - math.Abs(ry)
+	if faceX < faceY {
+		let s = if rx > 0.0 { -1.0 } else { 1.0 }
+		return Collision{ hit: true; normal: vecmath.Vec2.New(s, 0.0); penetration: r + faceX }
+	}
+	let sy = if ry > 0.0 { -1.0 } else { 1.0 }
+	Collision{ hit: true; normal: vecmath.Vec2.New(0.0, sy); penetration: r + faceY }
+}
+
+@NoGC
+fun ConvexCount(shape: Shape) -> I64 {
+	match shape {
+		.Polygon{ verts } => verts.Len()
+		.Aabb{ halfX: _hx; halfY: _hy } => 4
+		.Circle{ radius: _r } => 0
+	}
+}
+
+@NoGC
+fun ConvexVertex(pos: vecmath.Vec2, shape: Shape, idx: I64) -> vecmath.Vec2 {
+	match shape {
+		.Polygon{ verts } => pos.Add(verts[idx])
+		.Aabb{ halfX; halfY } => {
+			let sx = if idx == 1 || idx == 2 { halfX } else { -halfX }
+			let sy = if idx >= 2 { halfY } else { -halfY }
+			pos.Add(vecmath.Vec2.New(sx, sy))
+		}
+		.Circle{ radius: _r } => pos
+	}
+}
+
+@NoGC
+fun ConvexCenter(pos: vecmath.Vec2, shape: Shape) -> vecmath.Vec2 {
+	match shape {
+		.Polygon{ verts } => {
+			let n = verts.Len()
+			if n <= 0 { return pos }
+			var sx = 0.0
+			var sy = 0.0
+			var i = 0
+			for i < n {
+				sx += verts[i].x
+				sy += verts[i].y
+				i += 1
+			}
+			let inv = 1.0 / n as F64
+			vecmath.Vec2.New(pos.x + sx * inv, pos.y + sy * inv)
+		}
+		.Aabb{ halfX: _hx; halfY: _hy } => pos
+		.Circle{ radius: _r } => pos
+	}
+}
+
+struct Projection {
+	min: F64
+	max: F64
+}
+
+@NoGC
+fun ProjectConvex(pos: vecmath.Vec2, shape: Shape, ax: F64, ay: F64) -> Projection {
+	let n = ConvexCount(shape)
+	var lo = INF
+	var hi = -INF
+	var i = 0
+	for i < n {
+		let p = ConvexVertex(pos, shape, i)
+		let d = p.x * ax + p.y * ay
+		if d < lo {
+			lo = d
+		}
+		if d > hi {
+			hi = d
+		}
+		i += 1
+	}
+	Projection{ min: lo; max: hi }
+}
+
+@NoGC
+fun CircleConvex(c: vecmath.Vec2, r: F64, polyPos: vecmath.Vec2, shape: Shape) -> Collision {
+	let count = ConvexCount(shape)
+	if count < 3 { return NoHit() }
+	var inside = true
+	var bestDistSq = INF
+	var bestQx = c.x
+	var bestQy = c.y
+	var nearestEdge = 0
+	var e = 0
+	for e < count {
+		let v0 = ConvexVertex(polyPos, shape, e)
+		let next = if e + 1 < count { e + 1 } else { 0 }
+		let v1 = ConvexVertex(polyPos, shape, next)
+		let ex = v1.x - v0.x
+		let ey = v1.y - v0.y
+		let cross = ex * (c.y - v0.y) - ey * (c.x - v0.x)
+		if cross < 0.0 {
+			inside = false
+		}
+		let lenSq = ex * ex + ey * ey
+		var t = 0.0
+		if lenSq > 0.0 {
+			t = ((c.x - v0.x) * ex + (c.y - v0.y) * ey) / lenSq
+		}
+		if t < 0.0 {
+			t = 0.0
+		}
+		if t > 1.0 {
+			t = 1.0
+		}
+		let qx = v0.x + ex * t
+		let qy = v0.y + ey * t
+		let ddx = c.x - qx
+		let ddy = c.y - qy
+		let dSq = ddx * ddx + ddy * ddy
+		if dSq < bestDistSq {
+			bestDistSq = dSq
+			bestQx = qx
+			bestQy = qy
+			nearestEdge = e
+		}
+		e += 1
+	}
+	if inside {
+		let v0 = ConvexVertex(polyPos, shape, nearestEdge)
+		let next = if nearestEdge + 1 < count { nearestEdge + 1 } else { 0 }
+		let v1 = ConvexVertex(polyPos, shape, next)
+		let ex = v1.x - v0.x
+		let ey = v1.y - v0.y
+		let lenSq = ex * ex + ey * ey
+		if !(lenSq > 0.0) { return NoHit() }
+		let inv = 1.0 / math.Sqrt(lenSq)
+		// Outward normal of CCW edge (v0 -> v1) is (ey, -ex) / len.
+		let outX = ey * inv
+		let outY = -ex * inv
+		var dist = -((c.x - v0.x) * outX + (c.y - v0.y) * outY)
+		if dist < 0.0 {
+			dist = 0.0
+		}
+		let normal = UnitOrFallback(-outX, -outY)
+		return Collision{ hit: true; normal: normal; penetration: r + dist }
+	}
+	if !(bestDistSq < r * r) { return NoHit() }
+	if !(bestDistSq > 0.0) {
+		let v0 = ConvexVertex(polyPos, shape, nearestEdge)
+		let next = if nearestEdge + 1 < count { nearestEdge + 1 } else { 0 }
+		let v1 = ConvexVertex(polyPos, shape, next)
+		let ex = v1.x - v0.x
+		let ey = v1.y - v0.y
+		let lenSq = ex * ex + ey * ey
+		if !(lenSq > 0.0) { return NoHit() }
+		let inv = 1.0 / math.Sqrt(lenSq)
+		let outX = ey * inv
+		let outY = -ex * inv
+		return Collision{ hit: true; normal: UnitOrFallback(-outX, -outY); penetration: r }
+	}
+	let dist = math.Sqrt(bestDistSq)
+	if !math.IsFinite(dist) || !(dist > 0.0) { return NoHit() }
+	let normal = UnitOrFallback((bestQx - c.x) / dist, (bestQy - c.y) / dist)
+	Collision{ hit: true; normal: normal; penetration: r - dist }
+}
+
+@NoGC
+fun ConvexSat(pa: vecmath.Vec2, sa: Shape, pb: vecmath.Vec2, sb: Shape) -> Collision {
+	let na = ConvexCount(sa)
+	let nb = ConvexCount(sb)
+	if na < 3 || nb < 3 { return NoHit() }
+	var bestOverlap = INF
+	var bestAxisX = FALLBACK_AXIS_X
+	var bestAxisY = FALLBACK_AXIS_Y
+	var found = false
+	var pass = 0
+	for pass < 2 {
+		let basePos = if pass == 0 { pa } else { pb }
+		let baseShape = if pass == 0 { sa } else { sb }
+		let count = if pass == 0 { na } else { nb }
+		var e = 0
+		for e < count {
+			let v0 = ConvexVertex(basePos, baseShape, e)
+			let next = if e + 1 < count { e + 1 } else { 0 }
+			let v1 = ConvexVertex(basePos, baseShape, next)
+			let ex = v1.x - v0.x
+			let ey = v1.y - v0.y
+			let lenSq = ex * ex + ey * ey
+			if lenSq > 0.0 {
+				let inv = 1.0 / math.Sqrt(lenSq)
+				let ax = ey * inv
+				let ay = -ex * inv
+				if math.IsFinite(ax) && math.IsFinite(ay) {
+					let projA = ProjectConvex(pa, sa, ax, ay)
+					let projB = ProjectConvex(pb, sb, ax, ay)
+					let overlap = math.Min(projA.max, projB.max) - math.Max(projA.min, projB.min)
+					if !(overlap > 0.0) { return NoHit() }
+					if !found || overlap < bestOverlap {
+						found = true
+						bestOverlap = overlap
+						bestAxisX = ax
+						bestAxisY = ay
+					}
+				}
+			}
+			e += 1
+		}
+		pass += 1
+	}
+	if !found { return NoHit() }
+	let ca = ConvexCenter(pa, sa)
+	let cb = ConvexCenter(pb, sb)
+	let dx = cb.x - ca.x
+	let dy = cb.y - ca.y
+	let dot = dx * bestAxisX + dy * bestAxisY
+	var nx = bestAxisX
+	var ny = bestAxisY
+	if dot < 0.0 {
+		nx = -bestAxisX
+		ny = -bestAxisY
+	} else if dot == 0.0 {
+		nx = FALLBACK_AXIS_X
+		ny = FALLBACK_AXIS_Y
+	}
+	Collision{ hit: true; normal: UnitOrFallback(nx, ny); penetration: bestOverlap }
+}
+
+/// Collision query between two world-space shapes; normal points from A to B.
+@NoGC
+pub fun Collide(pa: vecmath.Vec2, sa: Shape, pb: vecmath.Vec2, sb: Shape) -> Collision {
+	match sa {
+		.Circle{ radius: ra } => match sb {
+			.Circle{ radius: rb } => CircleCircle(pa, ra, pb, rb)
+			.Aabb{ halfX; halfY } => CircleAabb(pa, ra, pb, halfX, halfY)
+			.Polygon{ verts: _v } => CircleConvex(pa, ra, pb, sb)
+		}
+		.Aabb{ halfX: hax; halfY: hay } => match sb {
+			.Circle{ radius: rb } => FlipCollision(CircleAabb(pb, rb, pa, hax, hay))
+			.Aabb{ halfX: hbx; halfY: hby } => AabbAabb(pa, hax, hay, pb, hbx, hby)
+			.Polygon{ verts: _v } => ConvexSat(pa, sa, pb, sb)
+		}
+		.Polygon{ verts: _v } => match sb {
+			.Circle{ radius: rb } => FlipCollision(CircleConvex(pb, rb, pa, sa))
+			.Aabb{ halfX: _hx; halfY: _hy } => ConvexSat(pa, sa, pb, sb)
+			.Polygon{ verts: _v2 } => ConvexSat(pa, sa, pb, sb)
+		}
+	}
+}

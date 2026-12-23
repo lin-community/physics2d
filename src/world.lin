@@ -1,0 +1,468 @@
+//! Deterministic 2D physics world: fixed-step accumulator, spatial hash
+//! broadphase, narrowphase contact generation, and no-GC sequential impulse
+//! resolution. No system clock, RNG, or global state is used.
+
+import core.math
+import vecmath
+
+const DEFAULT_FALLBACK_CELL_SIZE: F64 = 64.0
+
+fun IsFiniteVec(v: vecmath.Vec2) -> Bool {
+	math.IsFinite(v.x) && math.IsFinite(v.y)
+}
+
+fun ConfigError(msg: String) -> PhysicsError {
+	PhysicsError.New(.InvalidConfig, msg)
+}
+
+fun BodyError(msg: String) -> PhysicsError {
+	PhysicsError.New(.InvalidBody, msg)
+}
+
+fun ValidatePolygon(verts: List[vecmath.Vec2], maxVerts: I64) -> Bool {
+	let n = verts.Len()
+	if n < 3 || n > maxVerts { return false }
+	var i = 0
+	for i < n {
+		let v = verts[i]
+		if !math.IsFinite(v.x) || !math.IsFinite(v.y) { return false }
+		i += 1
+	}
+	// Strictly convex CCW: every consecutive turn is strictly positive and finite.
+	i = 0
+	for i < n {
+		let v0 = verts[i]
+		let i1 = if i + 1 < n { i + 1 } else { 0 }
+		let i2 = if i + 2 < n { i + 2 } else { i + 2 - n }
+		let v1 = verts[i1]
+		let v2 = verts[i2]
+		let e0x = v1.x - v0.x
+		let e0y = v1.y - v0.y
+		let e1x = v2.x - v1.x
+		let e1y = v2.y - v1.y
+		let turn = e0x * e1y - e0y * e1x
+		if !math.IsFinite(turn) || !(turn > 0.0) { return false }
+		i += 1
+	}
+	// Global convexity: every vertex lies on or to the left of every directed edge.
+	i = 0
+	for i < n {
+		let a = verts[i]
+		let b = verts[if i + 1 < n { i + 1 } else { 0 }]
+		let ex = b.x - a.x
+		let ey = b.y - a.y
+		if !(ex * ex + ey * ey > 0.0) { return false }
+		var k = 0
+		for k < n {
+			let p = verts[k]
+			let side = ex * (p.y - a.y) - ey * (p.x - a.x)
+			if !math.IsFinite(side) || side < 0.0 { return false }
+			k += 1
+		}
+		i += 1
+	}
+	true
+}
+
+fun ValidateShape(shape: Shape, maxVerts: I64) -> Bool {
+	match shape {
+		.Circle{ radius } => math.IsFinite(radius) && radius > 0.0
+		.Aabb{ halfX; halfY } => math.IsFinite(halfX) && halfX > 0.0 && math.IsFinite(halfY) && halfY > 0.0
+		.Polygon{ verts } => ValidatePolygon(verts, maxVerts)
+	}
+}
+
+fun ValidateBody(body: Body, opts: PhysicsOptions) -> Bool {
+	if !IsFiniteVec(body.pos) || !IsFiniteVec(body.vel) { return false }
+	if !math.IsFinite(body.mass) { return false }
+	if body.isStatic {
+		if body.mass < 0.0 { return false }
+	} else {
+		if !(body.mass > 0.0) { return false }
+	}
+	if !math.IsFinite(body.restitution) || body.restitution < 0.0 || body.restitution > 1.0 {
+		return false
+	}
+	if !math.IsFinite(body.friction) || body.friction < 0.0 || body.friction > 1.0 {
+		return false
+	}
+	ValidateShape(body.shape, opts.limits.maxPolygonVerts)
+}
+
+fun CopyShape(shape: Shape) -> Shape {
+	match shape {
+		.Circle{ radius } => .Circle{ radius: radius }
+		.Aabb{ halfX; halfY } => .Aabb{ halfX: halfX; halfY: halfY }
+		.Polygon{ verts } => {
+			let copy: List[vecmath.Vec2] = []
+			var i = 0
+			let n = verts.Len()
+			for i < n {
+				copy.Push(verts[i])
+				i += 1
+			}
+			.Polygon{ verts: copy }
+		}
+	}
+}
+
+/// Deterministic 2D physics world. Create with `World2d.New(opts)`.
+pub struct World2d {
+	opts: PhysicsOptions
+	hash: ^SpatialHash
+	entities: List[I64]
+	indexByEntity: Map[I64, I64]
+	shapes: List[Shape]
+	poses: List[vecmath.Vec2]
+	vels: List[vecmath.Vec2]
+	masses: List[F64]
+	invMasses: List[F64]
+	restitutions: List[F64]
+	frictions: List[F64]
+	isStatics: List[Bool]
+	accumulatorMs: F64
+	contactA: List[I64]
+	contactB: List[I64]
+	contactNx: List[F64]
+	contactNy: List[F64]
+	contactPen: List[F64]
+	pubContacts: List[Contact]
+	normalImpulses: List[F64]
+	tangentImpulses: List[F64]
+	velocityBias: List[F64]
+	contactMu: List[F64]
+}
+
+def World2d {
+	/// Creates an empty world after validating all options and limits.
+	pub fun New(opts: PhysicsOptions) -> ^World2d ! PhysicsError {
+		if !IsFiniteVec(opts.gravity) {
+			return .Err(ConfigError("gravity must be finite"))
+		}
+		if !math.IsFinite(opts.fixedDtMs) || !(opts.fixedDtMs > 0.0) {
+			return .Err(ConfigError("fixedDtMs must be finite and > 0"))
+		}
+		if opts.maxSubSteps < 1 { return .Err(ConfigError("maxSubSteps must be >= 1")) }
+		if opts.solverIterations < 1 {
+			return .Err(ConfigError("solverIterations must be >= 1"))
+		}
+		if !math.IsFinite(opts.cellSize) || !(opts.cellSize > 0.0) {
+			return .Err(ConfigError("cellSize must be finite and > 0"))
+		}
+		if !math.IsFinite(opts.linearDamping) || opts.linearDamping < 0.0 {
+			return .Err(ConfigError("linearDamping must be finite and >= 0"))
+		}
+		if opts.limits.maxBodies < 1 {
+			return .Err(ConfigError("limits.maxBodies must be >= 1"))
+		}
+		if opts.limits.maxPolygonVerts < 3 {
+			return .Err(ConfigError("limits.maxPolygonVerts must be >= 3"))
+		}
+		let cell = if opts.cellSize > 0.0 { opts.cellSize } else { DEFAULT_FALLBACK_CELL_SIZE }
+		let hash = SpatialHash.New(cell)
+		let entities: List[I64] = []
+		let indexByEntity: Map[I64, I64] = [:]
+		let shapes: List[Shape] = []
+		let poses: List[vecmath.Vec2] = []
+		let vels: List[vecmath.Vec2] = []
+		let masses: List[F64] = []
+		let invMasses: List[F64] = []
+		let restitutions: List[F64] = []
+		let frictions: List[F64] = []
+		let isStatics: List[Bool] = []
+		let contactA: List[I64] = []
+		let contactB: List[I64] = []
+		let contactNx: List[F64] = []
+		let contactNy: List[F64] = []
+		let contactPen: List[F64] = []
+		let pubContacts: List[Contact] = []
+		let normalImpulses: List[F64] = []
+		let tangentImpulses: List[F64] = []
+		let velocityBias: List[F64] = []
+		let contactMu: List[F64] = []
+		.Ok(box World2d{
+			opts: opts
+			hash: hash
+			entities: entities
+			indexByEntity: indexByEntity
+			shapes: shapes
+			poses: poses
+			vels: vels
+			masses: masses
+			invMasses: invMasses
+			restitutions: restitutions
+			frictions: frictions
+			isStatics: isStatics
+			accumulatorMs: 0.0
+			contactA: contactA
+			contactB: contactB
+			contactNx: contactNx
+			contactNy: contactNy
+			contactPen: contactPen
+			pubContacts: pubContacts
+			normalImpulses: normalImpulses
+			tangentImpulses: tangentImpulses
+			velocityBias: velocityBias
+			contactMu: contactMu
+		})
+	}
+
+	/// Adds a validated body; rejects duplicates, invalid data, and the body limit.
+	pub fun AddBody(var self, body: Body) -> Unit ! PhysicsError {
+		if !ValidateBody(body, self.opts) { return .Err(BodyError("invalid body")) }
+		match self.indexByEntity.Get(body.entity) {
+			.Some(_) => return .Err(PhysicsError.New(.DuplicateBody, "duplicate entity id"))
+			.None => {}
+		}
+		if self.entities.Len() >= self.opts.limits.maxBodies {
+			return .Err(PhysicsError.New(.LimitExceeded, "maxBodies limit reached"))
+		}
+		let idx = self.entities.Len()
+		self.entities.Push(body.entity)
+		self.indexByEntity.Set(body.entity, idx)
+		self.shapes.Push(CopyShape(body.shape))
+		self.poses.Push(body.pos)
+		self.vels.Push(body.vel)
+		self.masses.Push(body.mass)
+		self.invMasses.Push(if body.isStatic { 0.0 } else { 1.0 / body.mass })
+		self.restitutions.Push(body.restitution)
+		self.frictions.Push(body.friction)
+		self.isStatics.Push(body.isStatic)
+		.Ok(.())
+	}
+
+	/// Removes the body with `entity` using O(1) swap-remove; returns `false` when absent.
+	pub fun RemoveBody(var self, entity: I64) -> Bool {
+		let idx = match self.indexByEntity.Get(entity) {
+			.Some(v) => v
+			.None => return false
+		}
+		let last = self.entities.Len() - 1
+		if idx < 0 || idx > last { return false }
+		if idx != last {
+			let movedEntity = self.entities[last]
+			self.entities.Set(idx, movedEntity)
+			self.shapes.Set(idx, self.shapes[last])
+			self.poses.Set(idx, self.poses[last])
+			self.vels.Set(idx, self.vels[last])
+			self.masses.Set(idx, self.masses[last])
+			self.invMasses.Set(idx, self.invMasses[last])
+			self.restitutions.Set(idx, self.restitutions[last])
+			self.frictions.Set(idx, self.frictions[last])
+			self.isStatics.Set(idx, self.isStatics[last])
+			self.indexByEntity.Set(movedEntity, idx)
+		}
+		_ = self.entities.Pop()
+		_ = self.shapes.Pop()
+		_ = self.poses.Pop()
+		_ = self.vels.Pop()
+		_ = self.masses.Pop()
+		_ = self.invMasses.Pop()
+		_ = self.restitutions.Pop()
+		_ = self.frictions.Pop()
+		_ = self.isStatics.Pop()
+		_ = self.indexByEntity.Delete(entity)
+		true
+	}
+
+	/// Returns a copy of the body state for `entity`, or `.None` when absent.
+	pub fun Body(self, entity: I64) -> ?Body {
+		let idx = match self.indexByEntity.Get(entity) {
+			.Some(v) => v
+			.None => return .None
+		}
+		.Some(Body{
+			entity: entity
+			pos: self.poses[idx]
+			vel: self.vels[idx]
+			shape: CopyShape(self.shapes[idx])
+			mass: self.masses[idx]
+			restitution: self.restitutions[idx]
+			friction: self.frictions[idx]
+			isStatic: self.isStatics[idx]
+		})
+	}
+
+	/// Replaces an existing body after full validation; returns `.InvalidBody` for unknown ids.
+	pub fun SetBody(var self, body: Body) -> Unit ! PhysicsError {
+		if !ValidateBody(body, self.opts) { return .Err(BodyError("invalid body")) }
+		let idx = match self.indexByEntity.Get(body.entity) {
+			.Some(v) => v
+			.None => return .Err(BodyError("unknown entity id"))
+		}
+		self.shapes.Set(idx, CopyShape(body.shape))
+		self.poses.Set(idx, body.pos)
+		self.vels.Set(idx, body.vel)
+		self.masses.Set(idx, body.mass)
+		self.invMasses.Set(idx, if body.isStatic { 0.0 } else { 1.0 / body.mass })
+		self.restitutions.Set(idx, body.restitution)
+		self.frictions.Set(idx, body.friction)
+		self.isStatics.Set(idx, body.isStatic)
+		.Ok(.())
+	}
+
+	/// Number of live bodies.
+	pub fun BodyCount(self) -> I64 {
+		self.entities.Len()
+	}
+
+	/// Pending fixed-step accumulator time in milliseconds.
+	pub fun AccumulatorMs(self) -> F64 {
+		self.accumulatorMs
+	}
+
+	/// Number of contacts produced by the most recent fixed substep.
+	pub fun ContactCount(self) -> I64 {
+		self.pubContacts.Len()
+	}
+
+	/// Returns a snapshot copy of contacts from the most recent fixed substep.
+	pub fun Contacts(self) -> List[Contact] {
+		let out: List[Contact] = []
+		var i = 0
+		let n = self.pubContacts.Len()
+		for i < n {
+			out.Push(self.pubContacts[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Clears all bodies, contacts, scratch buffers, and pending accumulator time.
+	pub fun Clear(var self) {
+		self.entities.Clear()
+		self.indexByEntity.Clear()
+		self.shapes.Clear()
+		self.poses.Clear()
+		self.vels.Clear()
+		self.masses.Clear()
+		self.invMasses.Clear()
+		self.restitutions.Clear()
+		self.frictions.Clear()
+		self.isStatics.Clear()
+		self.accumulatorMs = 0.0
+		self.contactA.Clear()
+		self.contactB.Clear()
+		self.contactNx.Clear()
+		self.contactNy.Clear()
+		self.contactPen.Clear()
+		self.pubContacts.Clear()
+		self.normalImpulses.Clear()
+		self.tangentImpulses.Clear()
+		self.velocityBias.Clear()
+		self.contactMu.Clear()
+		self.hash.Clear()
+	}
+
+	/// Advances the world by `dtMs` milliseconds using fixed `fixedDtMs` substeps.
+	///
+	/// At most `maxSubSteps` substeps run per call; any remaining backlog is
+	/// discarded deterministically. Invalid or negative `dtMs` returns `.InvalidConfig`.
+	pub fun Step(var self, dtMs: F64) -> Unit ! PhysicsError {
+		if !math.IsFinite(dtMs) || dtMs < 0.0 {
+			return .Err(ConfigError("dtMs must be finite and >= 0"))
+		}
+		self.accumulatorMs += dtMs
+		let fixedDt = self.opts.fixedDtMs
+		let maxSteps = self.opts.maxSubSteps
+		var steps = 0
+		for steps < maxSteps && self.accumulatorMs >= fixedDt {
+			self.SimulateFixed(fixedDt / 1000.0)
+			self.accumulatorMs -= fixedDt
+			steps += 1
+		}
+		if steps >= maxSteps && self.accumulatorMs >= fixedDt {
+			self.accumulatorMs = 0.0
+		}
+		.Ok(.())
+	}
+
+	/// Runs one fixed simulation substep of `dtSec` seconds.
+	fun SimulateFixed(var self, dtSec: F64) {
+		let n = self.entities.Len()
+		if n <= 0 {
+			self.contactA.Clear()
+			self.contactB.Clear()
+			self.contactNx.Clear()
+			self.contactNy.Clear()
+			self.contactPen.Clear()
+			self.pubContacts.Clear()
+			return
+		}
+		// 1. External integration: gravity + linear damping, exact constant-accel position step.
+		let gx = self.opts.gravity.x
+		let gy = self.opts.gravity.y
+		let damping = self.opts.linearDamping
+		let dampFactor = if damping > 0.0 { 1.0 / (1.0 + damping * dtSec) } else { 1.0 }
+		let halfDt = 0.5 * dtSec
+		var i = 0
+		for i < n {
+			if !self.isStatics[i] {
+				let v0 = self.vels[i]
+				let vx = (v0.x + gx * dtSec) * dampFactor
+				let vy = (v0.y + gy * dtSec) * dampFactor
+				self.vels[i] = vecmath.Vec2.New(vx, vy)
+				let p = self.poses[i]
+				self.poses[i] = vecmath.Vec2.New(p.x + (v0.x + vx) * halfDt, p.y + (v0.y + vy) * halfDt)
+			}
+			i += 1
+		}
+
+		// 2. Broadphase + narrowphase contact generation into parallel arrays.
+		self.contactA.Clear()
+		self.contactB.Clear()
+		self.contactNx.Clear()
+		self.contactNy.Clear()
+		self.contactPen.Clear()
+		let pairs = self.hash.FindPairsPacked(self.poses, self.shapes)
+		let pn = pairs.Len()
+		var pi = 0
+		for pi < pn {
+			let pair = pairs[pi]
+			let ia = pair.a
+			let ib = pair.b
+			if self.invMasses[ia] > 0.0 || self.invMasses[ib] > 0.0 {
+				let hit = Collide(self.poses[ia], self.shapes[ia], self.poses[ib], self.shapes[ib])
+				if hit.hit {
+					self.contactA.Push(ia)
+					self.contactB.Push(ib)
+					self.contactNx.Push(hit.normal.x)
+					self.contactNy.Push(hit.normal.y)
+					self.contactPen.Push(hit.penetration)
+				}
+			}
+			pi += 1
+		}
+
+		// 3. Sequential impulse solve + Baumgarte position correction (@NoGC kernel).
+		let cn = self.contactA.Len()
+		for self.normalImpulses.Len() < cn {
+			self.normalImpulses.Push(0.0)
+		}
+		for self.tangentImpulses.Len() < cn {
+			self.tangentImpulses.Push(0.0)
+		}
+		for self.velocityBias.Len() < cn {
+			self.velocityBias.Push(0.0)
+		}
+		for self.contactMu.Len() < cn {
+			self.contactMu.Push(0.0)
+		}
+		if cn > 0 {
+			SolveContacts(self.poses, self.vels, self.invMasses, self.restitutions, self.frictions, self.contactA, self.contactB, self.contactNx, self.contactNy, self.contactPen, self.normalImpulses, self.tangentImpulses, self.velocityBias, self.contactMu, self.opts.solverIterations, dtSec)
+		}
+
+		// 4. Publish entity-id contacts snapshot for external inspection.
+		self.pubContacts.Clear()
+		var ci = 0
+		for ci < cn {
+			self.pubContacts.Push(Contact{
+				a: self.entities[self.contactA[ci]]
+				b: self.entities[self.contactB[ci]]
+				normal: vecmath.Vec2.New(self.contactNx[ci], self.contactNy[ci])
+				penetration: self.contactPen[ci]
+			})
+			ci += 1
+		}
+	}
+}

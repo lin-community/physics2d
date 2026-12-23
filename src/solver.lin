@@ -1,0 +1,176 @@
+//! `@NoGC` Sequential Impulse solver: accumulated normal impulses, clamped
+//! Coulomb friction impulses, restitution bias, and Baumgarte position correction.
+//!
+//! Contacts are passed as parallel scalar arrays so the hot loops avoid struct
+//! copies and temporary vector allocations. All scratch buffers are caller-owned
+//! and reused across steps; the solver performs zero heap allocation.
+//! Combined materials are deterministic: restitution uses `max(eA, eB)` and
+//! friction uses `sqrt(muA * muB)`.
+
+import core.math
+import vecmath
+
+const RESTITUTION_VELOCITY_THRESHOLD: F64 = 0.5
+const PENETRATION_SLOP: F64 = 0.005
+const BAUMGARTE_RATE: F64 = 48.0
+
+/// Solves `count` contacts stored in parallel arrays against dense body state.
+///
+/// `normalImpulses`, `tangentImpulses`, `velocityBias`, and `contactMu` must each
+/// have at least `contactA.Len()` preallocated entries. Normal components are
+/// expected to be unit length; the solver defensively re-normalizes malformed
+/// entries once before iterating. `restitutions`/`frictions`/`invMasses` are
+/// indexed by body; static bodies use `invMass == 0`.
+@NoGC
+pub fun SolveContacts(poses: List[vecmath.Vec2], vels: List[vecmath.Vec2], invMasses: List[F64], restitutions: List[F64], frictions: List[F64], contactA: List[I64], contactB: List[I64], contactNx: List[F64], contactNy: List[F64], contactPen: List[F64], normalImpulses: List[F64], tangentImpulses: List[F64], velocityBias: List[F64], contactMu: List[F64], iterations: I64, dt: F64) -> Unit {
+	let count = contactA.Len()
+	if count <= 0 || iterations <= 0 { return }
+
+	// Phase 0: reset accumulators, sanitize normals once, precompute restitution bias and mu.
+	var ci = 0
+	for ci < count {
+		let ia = contactA[ci]
+		let ib = contactB[ci]
+		var nx = contactNx[ci]
+		var ny = contactNy[ci]
+		let lenSq = nx * nx + ny * ny
+		if !math.IsFinite(lenSq) || !(lenSq > 0.0) {
+			nx = 1.0
+			ny = 0.0
+			contactNx[ci] = 1.0
+			contactNy[ci] = 0.0
+		} else if math.Abs(lenSq - 1.0) > 1e-12 {
+			let inv = 1.0 / math.Sqrt(lenSq)
+			nx *= inv
+			ny *= inv
+			contactNx[ci] = nx
+			contactNy[ci] = ny
+		}
+		normalImpulses[ci] = 0.0
+		tangentImpulses[ci] = 0.0
+		let invA = invMasses[ia]
+		let invB = invMasses[ib]
+		var bias = 0.0
+		if invA + invB > 0.0 {
+			let va = vels[ia]
+			let vb = vels[ib]
+			let rvx = vb.x - va.x
+			let rvy = vb.y - va.y
+			let vn = rvx * nx + rvy * ny
+			if vn < -RESTITUTION_VELOCITY_THRESHOLD {
+				let e = math.Max(restitutions[ia], restitutions[ib])
+				bias = -e * vn
+			}
+		}
+		velocityBias[ci] = bias
+		contactMu[ci] = math.Sqrt(frictions[ia] * frictions[ib])
+		ci += 1
+	}
+
+	// Phase 1: sequential impulses (normal accumulated clamp, then Coulomb friction).
+	var iter = 0
+	for iter < iterations {
+		ci = 0
+		for ci < count {
+			let ia = contactA[ci]
+			let ib = contactB[ci]
+			let invA = invMasses[ia]
+			let invB = invMasses[ib]
+			let sumInv = invA + invB
+			if sumInv > 0.0 {
+				let nx = contactNx[ci]
+				let ny = contactNy[ci]
+				let va = vels[ia]
+				let vb = vels[ib]
+				var vax = va.x
+				var vay = va.y
+				var vbx = vb.x
+				var vby = vb.y
+
+				let rvxN = vbx - vax
+				let rvyN = vby - vay
+				let vn = rvxN * nx + rvyN * ny
+				let deltaN = -(vn - velocityBias[ci]) / sumInv
+				let oldN = normalImpulses[ci]
+				var newN = oldN + deltaN
+				if newN < 0.0 {
+					newN = 0.0
+				}
+				let applyN = newN - oldN
+				normalImpulses[ci] = newN
+				if applyN != 0.0 {
+					let ix = nx * applyN
+					let iy = ny * applyN
+					vax -= ix * invA
+					vay -= iy * invA
+					vbx += ix * invB
+					vby += iy * invB
+				}
+
+				// Fixed unit tangent (-ny, nx); accumulated impulse clamped to Coulomb cone.
+				let tx = -ny
+				let ty = nx
+				let rvxT = vbx - vax
+				let rvyT = vby - vay
+				let vt = rvxT * tx + rvyT * ty
+				let deltaT = -vt / sumInv
+				let oldT = tangentImpulses[ci]
+				let maxFriction = contactMu[ci] * newN
+				var newT = oldT + deltaT
+				if newT > maxFriction {
+					newT = maxFriction
+				}
+				if newT < -maxFriction {
+					newT = -maxFriction
+				}
+				let applyT = newT - oldT
+				tangentImpulses[ci] = newT
+				if applyT != 0.0 {
+					let jx = tx * applyT
+					let jy = ty * applyT
+					vax -= jx * invA
+					vay -= jy * invA
+					vbx += jx * invB
+					vby += jy * invB
+				}
+
+				if applyN != 0.0 || applyT != 0.0 {
+					vels[ia] = vecmath.Vec2.New(vax, vay)
+					vels[ib] = vecmath.Vec2.New(vbx, vby)
+				}
+			}
+			ci += 1
+		}
+		iter += 1
+	}
+
+	// Phase 2: Baumgarte position correction with slop, rate-limited by dt.
+	let beta = math.Min(1.0, BAUMGARTE_RATE * dt)
+	if beta > 0.0 {
+		ci = 0
+		for ci < count {
+			let depth = contactPen[ci] - PENETRATION_SLOP
+			if depth > 0.0 {
+				let ia = contactA[ci]
+				let ib = contactB[ci]
+				let invA = invMasses[ia]
+				let invB = invMasses[ib]
+				let sumInv = invA + invB
+				if sumInv > 0.0 {
+					let nx = contactNx[ci]
+					let ny = contactNy[ci]
+					let corr = depth * beta / sumInv
+					if invA > 0.0 {
+						let pa = poses[ia]
+						poses[ia] = vecmath.Vec2.New(pa.x - nx * corr * invA, pa.y - ny * corr * invA)
+					}
+					if invB > 0.0 {
+						let pb = poses[ib]
+						poses[ib] = vecmath.Vec2.New(pb.x + nx * corr * invB, pb.y + ny * corr * invB)
+					}
+				}
+			}
+			ci += 1
+		}
+	}
+}

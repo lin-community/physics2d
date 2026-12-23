@@ -1,0 +1,372 @@
+//! Spatial Hash broadphase: uniform grid with reusable cell buckets and an
+//! oversized-body list for large shapes (such as static floors/walls).
+//!
+//! The cell table is a flat open-addressed array (linear probing) of reusable
+//! `List[I64]` buckets, avoiding per-step map allocation. `FindPairsPacked`
+//! runs in expected `O(N + P)` time for uniform body sizes where `P` is the
+//! number of AABB-overlapping pairs; it never performs an `O(N^2)` full scan of
+//! regular bodies. Pairs are canonical `(a, b)` dense indices with `a < b`,
+//! deduplicated across shared cells via reusable stamp arrays.
+
+import core.math
+import vecmath
+
+const CELL_COORD_LIMIT: I64 = 536870911
+const CELL_COORD_BIAS: I64 = 536870912
+const MAX_CELL_SPAN: I64 = 256
+const MAX_CELLS_PER_BODY: I64 = 64
+const STAMP_RESET_LIMIT: I64 = 9000000000000000000
+const INITIAL_TABLE_SIZE: I64 = 1024
+
+struct CellRange {
+	minX: I64
+	maxX: I64
+	minY: I64
+	maxY: I64
+}
+
+@NoGC
+fun CellCoord(v: F64, cellSize: F64) -> I64 {
+	var f = math.Floor(v / cellSize)
+	if !math.IsFinite(f) {
+		if f > 0.0 {
+			f = CELL_COORD_LIMIT as F64
+		} else {
+			f = -(CELL_COORD_LIMIT as F64)
+		}
+	}
+	if f > CELL_COORD_LIMIT as F64 {
+		f = CELL_COORD_LIMIT as F64
+	}
+	if f < -(CELL_COORD_LIMIT as F64) {
+		f = -(CELL_COORD_LIMIT as F64)
+	}
+	f as I64
+}
+
+@NoGC
+fun CellKey(cx: I64, cy: I64) -> I64 {
+	cx + CELL_COORD_BIAS << 32 | cy + CELL_COORD_BIAS
+}
+
+@NoGC
+fun HashKey(key: I64) -> I64 {
+	let h = key as U64 * 0x9E3779B97F4A7C15u64
+	let m = h ^ h >> 32u64
+	(m & 0x7FFFFFFFFFFFFFFFu64) as I64
+}
+
+@NoGC
+fun CellRangeOf(bb: vecmath.Aabb2, cellSize: F64) -> CellRange {
+	CellRange{
+		minX: CellCoord(bb.min.x, cellSize)
+		maxX: CellCoord(bb.max.x, cellSize)
+		minY: CellCoord(bb.min.y, cellSize)
+		maxY: CellCoord(bb.max.y, cellSize)
+	}
+}
+
+@NoGC
+fun IsOversizedRange(range: CellRange) -> Bool {
+	let nx = range.maxX - range.minX + 1
+	let ny = range.maxY - range.minY + 1
+	if nx > MAX_CELL_SPAN || ny > MAX_CELL_SPAN { return true }
+	if nx <= 0 || ny <= 0 { return true }
+	nx * ny > MAX_CELLS_PER_BODY
+}
+
+/// Reusable spatial hash grid. Create with `SpatialHash.New(cellSize)`.
+pub struct SpatialHash {
+	cellSize: F64
+	cellKeys: List[I64]
+	cellVals: List[I64]
+	bucketLists: List[List[I64]]
+	cellCount: I64
+	touched: List[I64]
+	oversized: List[I64]
+	bigFlags: List[Bool]
+	aabbs: List[vecmath.Aabb2]
+	stamps: List[I64]
+	stampId: I64
+	pairs: List[BroadphasePair]
+}
+
+def SpatialHash {
+	/// Creates a spatial hash; non-finite or non-positive `cellSize` falls back to `64.0`.
+	pub fun New(cellSize: F64) -> ^SpatialHash {
+		let cs = if math.IsFinite(cellSize) && cellSize > 0.0 { cellSize } else { 64.0 }
+		let keys: List[I64] = []
+		let vals: List[I64] = []
+		var i = 0
+		for i < INITIAL_TABLE_SIZE {
+			keys.Push(-1)
+			vals.Push(-1)
+			i += 1
+		}
+		box SpatialHash{
+			cellSize: cs
+			cellKeys: keys
+			cellVals: vals
+			bucketLists: []
+			cellCount: 0
+			touched: []
+			oversized: []
+			bigFlags: []
+			aabbs: []
+			stamps: []
+			stampId: 0
+			pairs: []
+		}
+	}
+
+	/// Clears reusable buffers and resets the cell table.
+	pub fun Clear(var self) {
+		self.cellKeys.Clear()
+		self.cellVals.Clear()
+		var i = 0
+		for i < INITIAL_TABLE_SIZE {
+			self.cellKeys.Push(-1)
+			self.cellVals.Push(-1)
+			i += 1
+		}
+		self.bucketLists.Clear()
+		self.cellCount = 0
+		self.touched.Clear()
+		self.oversized.Clear()
+		self.bigFlags.Clear()
+		self.aabbs.Clear()
+		self.stamps.Clear()
+		self.stampId = 0
+		self.pairs.Clear()
+	}
+
+	fun GrowTable(var self) {
+		let oldKeys = self.cellKeys
+		let oldVals = self.cellVals
+		let oldLen = oldKeys.Len()
+		let newLen = oldLen * 2
+		let newKeys: List[I64] = []
+		let newVals: List[I64] = []
+		var i = 0
+		for i < newLen {
+			newKeys.Push(-1)
+			newVals.Push(-1)
+			i += 1
+		}
+		let newMask = newLen - 1
+		i = 0
+		for i < oldLen {
+			let key = oldKeys[i]
+			if key != -1 {
+				let val = oldVals[i]
+				var slot = HashKey(key) & newMask
+				for newKeys[slot] != -1 {
+					slot = slot + 1 & newMask
+				}
+				newKeys[slot] = key
+				newVals[slot] = val
+			}
+			i += 1
+		}
+		self.cellKeys = newKeys
+		self.cellVals = newVals
+	}
+
+	fun GetOrCreateBucket(var self, key: I64) -> I64 {
+		if (self.cellCount + 1) * 2 >= self.cellKeys.Len() {
+			self.GrowTable()
+		}
+		let mask = self.cellKeys.Len() - 1
+		var slot = HashKey(key) & mask
+		for {
+			let k = self.cellKeys[slot]
+			if k == key { return self.cellVals[slot] }
+			if k == -1 {
+				let bid = self.bucketLists.Len()
+				let bucket: List[I64] = []
+				self.bucketLists.Push(bucket)
+				self.cellKeys[slot] = key
+				self.cellVals[slot] = bid
+				self.cellCount += 1
+				return bid
+			}
+			slot = slot + 1 & mask
+		}
+		-1
+	}
+
+	fun FindBucket(self, key: I64) -> I64 {
+		let mask = self.cellKeys.Len() - 1
+		var slot = HashKey(key) & mask
+		for {
+			let k = self.cellKeys[slot]
+			if k == key { return self.cellVals[slot] }
+			if k == -1 { return -1 }
+			slot = slot + 1 & mask
+		}
+		-1
+	}
+
+	/// Convenience wrapper that computes pairs directly from a `List[Body]`.
+	pub fun FindPairs(var self, bodies: List[Body]) -> List[BroadphasePair] {
+		let poses: List[vecmath.Vec2] = []
+		let shapes: List[Shape] = []
+		var i = 0
+		let n = bodies.Len()
+		for i < n {
+			poses.Push(bodies[i].pos)
+			shapes.Push(bodies[i].shape)
+			i += 1
+		}
+		self.FindPairsPacked(poses, shapes)
+	}
+
+	/// Recomputes broadphase candidate pairs for packed body state and returns the reused pair list.
+	///
+	/// Every pair has AABB-overlapping shapes and canonical dense indices `a < b`;
+	/// no pair is emitted twice. Oversized bodies (sprawling many hash cells) are
+	/// tested through a dedicated list instead of exploding the cell table.
+	pub fun FindPairsPacked(var self, poses: List[vecmath.Vec2], shapes: List[Shape]) -> List[BroadphasePair] {
+		// Clear previously touched bucket lists in place to reuse capacity.
+		var ti = 0
+		let tn = self.touched.Len()
+		for ti < tn {
+			let bid = self.touched[ti]
+			self.bucketLists[bid].Clear()
+			ti += 1
+		}
+		self.touched.Clear()
+		self.oversized.Clear()
+		self.pairs.Clear()
+		let pn = poses.Len()
+		let sn = shapes.Len()
+		let n = if pn < sn { pn } else { sn }
+		if n <= 0 { return self.pairs }
+
+		// Grow reusable per-body scratch storage monotonically.
+		for self.aabbs.Len() < n {
+			self.aabbs.Push(vecmath.Aabb2.New(vecmath.Vec2.Zero(), vecmath.Vec2.Zero()))
+		}
+		for self.stamps.Len() < n {
+			self.stamps.Push(0)
+		}
+		for self.bigFlags.Len() < n {
+			self.bigFlags.Push(false)
+		}
+
+		// Pass 1: compute AABBs, classify oversized bodies, populate cell buckets.
+		var i = 0
+		for i < n {
+			let aabb = ShapeAabb(poses[i], shapes[i])
+			self.aabbs[i] = aabb
+			let range = CellRangeOf(aabb, self.cellSize)
+			let big = IsOversizedRange(range)
+			self.bigFlags[i] = big
+			if big {
+				self.oversized.Push(i)
+			} else {
+				var cy = range.minY
+				for cy <= range.maxY {
+					var cx = range.minX
+					for cx <= range.maxX {
+						let key = CellKey(cx, cy)
+						let bid = self.GetOrCreateBucket(key)
+						let bucket = self.bucketLists[bid]
+						if bucket.Len() == 0 {
+							self.touched.Push(bid)
+						}
+						bucket.Push(i)
+						cx += 1
+					}
+					cy += 1
+				}
+			}
+			i += 1
+		}
+
+		// Pass 2: non-oversized pairs. Outer i ascending, bucket entries j > i,
+		// deduped per outer body with stamps (multi-cell overlap emits once).
+		i = 0
+		for i < n {
+			if !self.bigFlags[i] {
+				self.stampId += 1
+				if self.stampId >= STAMP_RESET_LIMIT {
+					var si = 0
+					for si < n {
+						self.stamps[si] = 0
+						si += 1
+					}
+					self.stampId = 1
+				}
+				let stamp = self.stampId
+				let range = CellRangeOf(self.aabbs[i], self.cellSize)
+				var cy = range.minY
+				for cy <= range.maxY {
+					var cx = range.minX
+					for cx <= range.maxX {
+						let bid = self.FindBucket(CellKey(cx, cy))
+						if bid >= 0 {
+							let bucket = self.bucketLists[bid]
+							var k = 0
+							let bn = bucket.Len()
+							for k < bn {
+								let j = bucket[k]
+								if j > i && self.stamps[j] != stamp {
+									self.stamps[j] = stamp
+									if self.aabbs[i].Intersects(self.aabbs[j]) {
+										self.pairs.Push(BroadphasePair{ a: i; b: j })
+									}
+								}
+								k += 1
+							}
+						}
+						cx += 1
+					}
+					cy += 1
+				}
+			}
+			i += 1
+		}
+
+		// Pass 3: oversized bodies against all bodies; skip duplicate big-big when k < o.
+		var oi = 0
+		let on = self.oversized.Len()
+		for oi < on {
+			let o = self.oversized[oi]
+			var k = 0
+			for k < n {
+				if k != o {
+					let skip = self.bigFlags[k] && k < o
+					if !skip && self.aabbs[o].Intersects(self.aabbs[k]) {
+						let lo = if o < k { o } else { k }
+						let hi = if o < k { k } else { o }
+						self.pairs.Push(BroadphasePair{ a: lo; b: hi })
+					}
+				}
+				k += 1
+			}
+			oi += 1
+		}
+		self.pairs
+	}
+
+	/// Returns the pair list produced by the last `FindPairsPacked`/`FindPairs` call.
+	pub fun Pairs(self) -> List[BroadphasePair] {
+		self.pairs
+	}
+
+	/// Number of pairs produced by the last `FindPairsPacked`/`FindPairs` call.
+	pub fun PairCount(self) -> I64 {
+		self.pairs.Len()
+	}
+
+	/// Number of cells occupied during the last `FindPairsPacked` call.
+	pub fun TouchedCellCount(self) -> I64 {
+		self.touched.Len()
+	}
+
+	/// Number of oversized bodies found during the last `FindPairsPacked` call.
+	pub fun OversizedCount(self) -> I64 {
+		self.oversized.Len()
+	}
+}

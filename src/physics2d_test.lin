@@ -1,0 +1,590 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import vecmath
+
+fun NaN() -> F64 {
+	0.0 / 0.0
+}
+
+fun Inf() -> F64 {
+	1.0 / 0.0
+}
+
+fun AssertNear(t: ^testing.Test, actual: F64, expected: F64, eps: F64, label: String) {
+	t.Assert(math.IsFinite(actual) && math.Abs(actual - expected) <= eps, label + " expected=" + expected.ToString() + " actual=" + actual.ToString())
+}
+
+fun AssertVecNear(t: ^testing.Test, actual: vecmath.Vec2, ex: F64, ey: F64, eps: F64, label: String) {
+	AssertNear(t, actual.x, ex, eps, label + ".x")
+	AssertNear(t, actual.y, ey, eps, label + ".y")
+}
+
+fun AssertUnit(t: ^testing.Test, v: vecmath.Vec2, label: String) {
+	let len = v.Len()
+	AssertNear(t, len, 1.0, 1e-9, label + " unit length")
+}
+
+fun ExpectHit(t: ^testing.Test, c: Collision, pen: F64, nx: F64, ny: F64, label: String) {
+	t.Assert(c.hit, label + " must hit")
+	AssertUnit(t, c.normal, label)
+	AssertNear(t, c.penetration, pen, 1e-9, label + " penetration")
+	AssertVecNear(t, c.normal, nx, ny, 1e-9, label + " normal")
+}
+
+fun ExpectMiss(t: ^testing.Test, c: Collision, label: String) {
+	t.Assert(!c.hit, label + " must miss")
+	t.Assert(c.penetration == 0.0, label + " miss penetration zero")
+}
+
+fun SquareVerts(half: F64) -> List[vecmath.Vec2] {
+	[vecmath.Vec2.New(-half, -half), vecmath.Vec2.New(half, -half), vecmath.Vec2.New(half, half), vecmath.Vec2.New(-half, half)]
+}
+
+fun RegularVerts(n: I64) -> List[vecmath.Vec2] {
+	let out: List[vecmath.Vec2] = []
+	var i = 0
+	for i < n {
+		let a = i as F64 * (2.0 * math.PI / n as F64)
+		out.Push(vecmath.Vec2.New(math.Cos(a), math.Sin(a)))
+		i += 1
+	}
+	out
+}
+
+fun CircleBody(entity: I64, x: F64, y: F64, r: F64) -> Body {
+	Body{
+		entity: entity
+		pos: vecmath.Vec2.New(x, y)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: r }
+		mass: 1.0
+	}
+}
+
+fun AabbBody(entity: I64, x: F64, y: F64, hx: F64, hy: F64) -> Body {
+	Body{
+		entity: entity
+		pos: vecmath.Vec2.New(x, y)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: hx; halfY: hy }
+		mass: 1.0
+	}
+}
+
+fun MustWorld(t: ^testing.Test, opts: PhysicsOptions) -> ^World2d {
+	match World2d.New(opts) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("World2d.New failed: " + e.ToString())
+			panic "World2d.New failed"
+		}
+	}
+}
+
+fun MustAdd(t: ^testing.Test, w: ^World2d, body: Body) {
+	match w.AddBody(body) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddBody failed: " + e.ToString())
+	}
+}
+
+fun MustStep(t: ^testing.Test, w: ^World2d, dtMs: F64) {
+	match w.Step(dtMs) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Step failed: " + e.ToString())
+	}
+}
+
+fun BodyOf(t: ^testing.Test, w: ^World2d, entity: I64) -> Body {
+	match w.Body(entity) {
+		.Some(b) => b
+		.None => {
+			t.Fail("Body missing: " + entity.ToString())
+			panic "Body missing"
+		}
+	}
+}
+
+fun ExpectAddErr(t: ^testing.Test, w: ^World2d, body: Body, kind: PhysicsErrorKind, label: String) {
+	match w.AddBody(body) {
+		.Ok(_) => t.Fail("expected error: " + label)
+		.Err(e) => t.Assert(e.kind == kind, label + " got " + e.ToString())
+	}
+}
+
+fun ExpectInvalidConfig(t: ^testing.Test, opts: PhysicsOptions, label: String) {
+	match World2d.New(opts) {
+		.Ok(_) => t.Fail("expected InvalidConfig: " + label)
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, label + " got " + e.ToString())
+	}
+}
+
+@Test
+fun TestErrorsAndShapeCollisions(t: ^testing.Test) {
+	t.Equal(PhysicsErrorKind.DuplicateBody.ToString(), "DuplicateBody")
+	t.Equal(PhysicsErrorKind.InvalidBody.ToString(), "InvalidBody")
+	t.Equal(PhysicsErrorKind.InvalidConfig.ToString(), "InvalidConfig")
+	t.Equal(PhysicsErrorKind.LimitExceeded.ToString(), "LimitExceeded")
+	t.Equal(PhysicsError.New(.InvalidConfig, "bad").ToString(), "physics2d: InvalidConfig: bad")
+	t.Equal(PhysicsError.New(.DuplicateBody, "").ToString(), "physics2d: DuplicateBody")
+
+	let a = vecmath.Vec2.New(0.0, 0.0)
+	let b = vecmath.Vec2.New(1.5, 0.0)
+	let circle = Shape.Circle{ radius: 1.0 }
+	let circleB = Shape.Circle{ radius: 1.0 }
+	ExpectHit(t, Collide(a, circle, b, circleB), 0.5, 1.0, 0.0, "circle-circle x")
+	ExpectHit(t, Collide(b, circleB, a, circle), 0.5, -1.0, 0.0, "circle-circle reversed")
+	ExpectHit(t, Collide(a, circle, a, .Circle{ radius: 2.0 }), 3.0, 1.0, 0.0, "coincident circles fallback")
+	ExpectMiss(t, Collide(a, circle, vecmath.Vec2.New(2.0, 0.0), circleB), "touching circles")
+	ExpectMiss(t, Collide(a, circle, vecmath.Vec2.New(2.5, 0.0), circleB), "separated circles")
+
+	let boxA = Shape.Aabb{ halfX: 1.0; halfY: 2.0 }
+	let boxHalf = Shape.Aabb{ halfX: 1.0; halfY: 1.0 }
+	ExpectHit(t, Collide(a, boxA, b, boxHalf), 0.5, 1.0, 0.0, "aabb-aabb x")
+	ExpectHit(t, Collide(b, boxHalf, a, boxA), 0.5, -1.0, 0.0, "aabb-aabb reversed")
+	ExpectHit(t, Collide(a, boxA, vecmath.Vec2.New(0.0, 2.5), boxHalf), 0.5, 0.0, 1.0, "aabb-aabb y")
+	ExpectMiss(t, Collide(a, boxA, vecmath.Vec2.New(2.0, 0.0), boxHalf), "touching aabb")
+	ExpectHit(t, Collide(a, boxA, a, boxA), 2.0, 1.0, 0.0, "coincident aabb fallback")
+	let sq0 = Shape.Polygon{ verts: SquareVerts(1.0) }
+	let sq1 = Shape.Polygon{ verts: SquareVerts(1.0) }
+	let pos15 = vecmath.Vec2.New(1.5, 0.0)
+	ExpectHit(t, Collide(a, boxA, b, boxHalf), 0.5, 1.0, 0.0, "aabb-aabb reference x")
+	ExpectHit(t, Collide(a, sq0, pos15, sq1), 0.5, 1.0, 0.0, "square-square SAT")
+	ExpectHit(t, Collide(pos15, sq1, a, sq0), 0.5, -1.0, 0.0, "square-square SAT reversed")
+	ExpectMiss(t, Collide(a, sq0, vecmath.Vec2.New(2.0, 0.0), sq1), "touching squares SAT")
+	ExpectMiss(t, Collide(a, sq0, vecmath.Vec2.New(3.0, 0.0), sq1), "separated squares SAT")
+	ExpectHit(t, Collide(a, boxHalf, pos15, sq1), 0.5, 1.0, 0.0, "aabb-polygon SAT")
+	ExpectHit(t, Collide(pos15, sq1, a, boxHalf), 0.5, -1.0, 0.0, "polygon-aabb SAT")
+	ExpectHit(t, Collide(a, sq0, a, sq0), 2.0, 1.0, 0.0, "coincident squares fallback")
+
+	ExpectHit(t, Collide(a, circle, pos15, boxHalf), 0.5, 1.0, 0.0, "circle-box face")
+	ExpectHit(t, Collide(pos15, boxHalf, a, circle), 0.5, -1.0, 0.0, "box-circle face")
+	ExpectHit(t, Collide(a, circle, vecmath.Vec2.New(1.0, 1.0), .Aabb{ halfX: 0.5; halfY: 0.5 }), 1.0 - math.Sqrt(0.5), math.Sqrt(0.5), math.Sqrt(0.5), "circle-box corner")
+	ExpectHit(t, Collide(vecmath.Vec2.New(0.2, 0.0), .Circle{ radius: 0.5 }, a, boxHalf), 1.3, -1.0, 0.0, "circle center inside box")
+	ExpectMiss(t, Collide(vecmath.Vec2.New(3.0, 0.0), circle, a, boxHalf), "separated circle-box")
+
+	ExpectHit(t, Collide(a, circle, pos15, sq1), 0.5, 1.0, 0.0, "circle-polygon edge")
+	ExpectHit(t, Collide(pos15, sq1, a, circle), 0.5, -1.0, 0.0, "polygon-circle edge")
+	ExpectHit(t, Collide(vecmath.Vec2.New(0.0, 0.2), .Circle{ radius: 0.2 }, a, sq1), 1.0, 0.0, -1.0, "circle center inside polygon")
+	ExpectMiss(t, Collide(vecmath.Vec2.New(3.0, 0.0), circle, a, sq1), "separated circle-polygon")
+
+	let circBox = ShapeAabb(vecmath.Vec2.New(1.0, 2.0), .Circle{ radius: 2.0 })
+	AssertVecNear(t, circBox.min, -1.0, 0.0, 1e-12, "circle aabb min")
+	AssertVecNear(t, circBox.max, 3.0, 4.0, 1e-12, "circle aabb max")
+	let pbox = ShapeAabb(vecmath.Vec2.New(2.0, 0.0), .Polygon{ verts: SquareVerts(1.0) })
+	AssertVecNear(t, pbox.min, 1.0, -1.0, 1e-12, "polygon aabb min")
+	AssertVecNear(t, pbox.max, 3.0, 1.0, 1e-12, "polygon aabb max")
+
+	// Zero-distance and extreme magnitude normals stay finite and unit length.
+	ExpectHit(t, Collide(a, .Circle{ radius: 1e-9 }, a, .Circle{ radius: 1e-9 }), 2e-9, 1.0, 0.0, "tiny coincident circles")
+	let bigC: Shape = .Circle{ radius: 1e6 }
+	ExpectHit(t, Collide(a, bigC, vecmath.Vec2.New(1.5e6, 0.0), bigC), 5e5, 1.0, 0.0, "huge circles")
+}
+
+@Test
+fun TestWorldLifecycleAndValidation(t: ^testing.Test) {
+	let opts = PhysicsOptions{ gravity: vecmath.Vec2.New(0.0, -9.81); cellSize: 2.0 }
+	let w = MustWorld(t, opts)
+	t.Equal(w.BodyCount(), 0)
+	t.Assert(w.Body(1).IsNone(), "missing body is None")
+	match w.Body(1) {
+		.Some(_) => t.Fail("Body(1) must be None")
+		.None => {}
+	}
+	let b1 = CircleBody(1, 0.0, 0.0, 0.5)
+	MustAdd(t, w, b1)
+	MustAdd(t, w, AabbBody(2, 3.0, 0.0, 1.0, 1.0))
+	t.Equal(w.BodyCount(), 2)
+	ExpectAddErr(t, w, CircleBody(1, 5.0, 5.0, 0.5), .DuplicateBody, "duplicate entity")
+	let got = BodyOf(t, w, 1)
+	AssertVecNear(t, got.pos, 0.0, 0.0, 1e-12, "body pos")
+	AssertVecNear(t, got.vel, 0.0, 0.0, 1e-12, "body vel")
+	t.Equal(got.entity, 1)
+
+	var updated = b1
+	updated.pos = vecmath.Vec2.New(2.0, 3.0)
+	updated.vel = vecmath.Vec2.New(1.0, -1.0)
+	updated.mass = 4.0
+	updated.restitution = 0.75
+	updated.friction = 0.25
+	match w.SetBody(updated) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetBody failed: " + e.ToString())
+	}
+	let after = BodyOf(t, w, 1)
+	AssertVecNear(t, after.pos, 2.0, 3.0, 1e-12, "set body pos")
+	AssertVecNear(t, after.vel, 1.0, -1.0, 1e-12, "set body vel")
+	AssertNear(t, after.mass, 4.0, 1e-12, "set body mass")
+	AssertNear(t, after.restitution, 0.75, 1e-12, "set body restitution")
+	match w.SetBody(CircleBody(999, 0.0, 0.0, 0.5)) {
+		.Ok(_) => t.Fail("SetBody unknown must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidBody, "SetBody unknown kind")
+	}
+	var badSet = b1
+	badSet.mass = 0.0
+	match w.SetBody(badSet) {
+		.Ok(_) => t.Fail("SetBody invalid must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidBody, "SetBody invalid kind")
+	}
+
+	// Swap-remove: remove first of two, remaining entity stays intact.
+	t.Equal(w.BodyCount(), 2)
+	t.Assert(w.RemoveBody(1), "remove entity 1")
+	t.Assert(!w.RemoveBody(1), "double remove false")
+	t.Assert(!w.RemoveBody(12345), "unknown remove false")
+	t.Equal(w.BodyCount(), 1)
+	match w.Body(2) {
+		.Some(b) => AssertVecNear(t, b.pos, 3.0, 0.0, 1e-12, "swap-removed survivor")
+		.None => t.Fail("entity 2 must survive swap-remove")
+	}
+	w.Clear()
+	t.Equal(w.BodyCount(), 0)
+	t.Equal(w.ContactCount(), 0)
+
+	// Adversarial body validation matrix.
+	let vw = MustWorld(t, PhysicsOptions{})
+	let base = CircleBody(10, 0.0, 0.0, 1.0)
+	var b = base
+	b.mass = 0.0
+	ExpectAddErr(t, vw, b, .InvalidBody, "dynamic mass 0")
+	b = base
+	b.mass = -1.0
+	ExpectAddErr(t, vw, b, .InvalidBody, "dynamic mass negative")
+	b = base
+	b.mass = NaN()
+	ExpectAddErr(t, vw, b, .InvalidBody, "dynamic mass NaN")
+	b = base
+	b.mass = Inf()
+	ExpectAddErr(t, vw, b, .InvalidBody, "dynamic mass Inf")
+	b = base
+	b.isStatic = true
+	b.mass = -0.1
+	ExpectAddErr(t, vw, b, .InvalidBody, "static mass negative")
+	b = base
+	b.shape = .Circle{ radius: 0.0 }
+	ExpectAddErr(t, vw, b, .InvalidBody, "circle radius 0")
+	b = base
+	b.shape = .Circle{ radius: -1.0 }
+	ExpectAddErr(t, vw, b, .InvalidBody, "circle radius negative")
+	b = base
+	b.shape = .Circle{ radius: NaN() }
+	ExpectAddErr(t, vw, b, .InvalidBody, "circle radius NaN")
+	b = base
+	b.shape = .Aabb{ halfX: 0.0; halfY: 1.0 }
+	ExpectAddErr(t, vw, b, .InvalidBody, "aabb halfX 0")
+	b = base
+	b.shape = .Aabb{ halfX: 1.0; halfY: -1.0 }
+	ExpectAddErr(t, vw, b, .InvalidBody, "aabb halfY negative")
+	b = base
+	b.shape = .Aabb{ halfX: 1.0; halfY: NaN() }
+	ExpectAddErr(t, vw, b, .InvalidBody, "aabb halfY NaN")
+	b = base
+	b.pos = vecmath.Vec2.New(NaN(), 0.0)
+	ExpectAddErr(t, vw, b, .InvalidBody, "pos NaN")
+	b = base
+	b.pos = vecmath.Vec2.New(0.0, Inf())
+	ExpectAddErr(t, vw, b, .InvalidBody, "pos Inf")
+	b = base
+	b.vel = vecmath.Vec2.New(0.0, NaN())
+	ExpectAddErr(t, vw, b, .InvalidBody, "vel NaN")
+	b = base
+	b.restitution = -0.1
+	ExpectAddErr(t, vw, b, .InvalidBody, "restitution low")
+	b = base
+	b.restitution = 1.1
+	ExpectAddErr(t, vw, b, .InvalidBody, "restitution high")
+	b = base
+	b.friction = -0.1
+	ExpectAddErr(t, vw, b, .InvalidBody, "friction low")
+	b = base
+	b.friction = 1.1
+	ExpectAddErr(t, vw, b, .InvalidBody, "friction high")
+	b = base
+	b.friction = NaN()
+	ExpectAddErr(t, vw, b, .InvalidBody, "friction NaN")
+
+	let tri2: List[vecmath.Vec2] = [vecmath.Vec2.New(0.0, 0.0), vecmath.Vec2.New(1.0, 0.0)]
+	let cw: List[vecmath.Vec2] = [vecmath.Vec2.New(-1.0, -1.0), vecmath.Vec2.New(-1.0, 1.0), vecmath.Vec2.New(1.0, 1.0), vecmath.Vec2.New(1.0, -1.0)]
+	let collinear: List[vecmath.Vec2] = [vecmath.Vec2.New(0.0, 0.0), vecmath.Vec2.New(1.0, 0.0), vecmath.Vec2.New(2.0, 0.0)]
+	let dupVert: List[vecmath.Vec2] = [vecmath.Vec2.New(0.0, 0.0), vecmath.Vec2.New(1.0, 0.0), vecmath.Vec2.New(1.0, 0.0), vecmath.Vec2.New(0.0, 1.0)]
+	let nanVert: List[vecmath.Vec2] = [vecmath.Vec2.New(0.0, 0.0), vecmath.Vec2.New(NaN(), 0.0), vecmath.Vec2.New(0.0, 1.0)]
+	b = base
+	b.shape = .Polygon{ verts: tri2 }
+	ExpectAddErr(t, vw, b, .InvalidBody, "polygon 2 verts")
+	b = base
+	b.shape = .Polygon{ verts: cw }
+	ExpectAddErr(t, vw, b, .InvalidBody, "polygon clockwise")
+	b = base
+	b.shape = .Polygon{ verts: collinear }
+	ExpectAddErr(t, vw, b, .InvalidBody, "polygon collinear")
+	b = base
+	b.shape = .Polygon{ verts: dupVert }
+	ExpectAddErr(t, vw, b, .InvalidBody, "polygon duplicate vertex")
+	b = base
+	b.shape = .Polygon{ verts: nanVert }
+	ExpectAddErr(t, vw, b, .InvalidBody, "polygon NaN vertex")
+	b = base
+	b.shape = .Polygon{ verts: RegularVerts(65) }
+	ExpectAddErr(t, vw, b, .InvalidBody, "polygon 65 verts default limit")
+	b = base
+	b.shape = .Polygon{ verts: RegularVerts(64) }
+	MustAdd(t, vw, b)
+
+	let lw = MustWorld(t, PhysicsOptions{ limits: PhysicsLimits{ maxBodies: 2; maxPolygonVerts: 4 } })
+	MustAdd(t, lw, CircleBody(1, 0.0, 0.0, 1.0))
+	MustAdd(t, lw, CircleBody(2, 1.0, 0.0, 1.0))
+	ExpectAddErr(t, lw, CircleBody(3, 2.0, 0.0, 1.0), .LimitExceeded, "maxBodies exceeded")
+	var poly4 = CircleBody(4, 0.0, 0.0, 1.0)
+	poly4.shape = .Polygon{ verts: SquareVerts(1.0) }
+	let lw2 = MustWorld(t, PhysicsOptions{ limits: PhysicsLimits{ maxBodies: 10; maxPolygonVerts: 4 } })
+	MustAdd(t, lw2, poly4)
+	poly4.entity = 5
+	poly4.shape = .Polygon{ verts: RegularVerts(5) }
+	ExpectAddErr(t, lw2, poly4, .InvalidBody, "polygon maxPolygonVerts+1")
+
+	// Invalid configurations.
+	ExpectInvalidConfig(t, PhysicsOptions{ fixedDtMs: 0.0 }, "fixedDtMs 0")
+	ExpectInvalidConfig(t, PhysicsOptions{ fixedDtMs: -1.0 }, "fixedDtMs negative")
+	ExpectInvalidConfig(t, PhysicsOptions{ fixedDtMs: NaN() }, "fixedDtMs NaN")
+	ExpectInvalidConfig(t, PhysicsOptions{ maxSubSteps: 0 }, "maxSubSteps 0")
+	ExpectInvalidConfig(t, PhysicsOptions{ solverIterations: 0 }, "solverIterations 0")
+	ExpectInvalidConfig(t, PhysicsOptions{ cellSize: 0.0 }, "cellSize 0")
+	ExpectInvalidConfig(t, PhysicsOptions{ cellSize: -2.0 }, "cellSize negative")
+	ExpectInvalidConfig(t, PhysicsOptions{ cellSize: NaN() }, "cellSize NaN")
+	ExpectInvalidConfig(t, PhysicsOptions{ linearDamping: -0.1 }, "linearDamping negative")
+	ExpectInvalidConfig(t, PhysicsOptions{ linearDamping: Inf() }, "linearDamping Inf")
+	ExpectInvalidConfig(t, PhysicsOptions{ gravity: vecmath.Vec2.New(NaN(), 0.0) }, "gravity NaN")
+	ExpectInvalidConfig(t, PhysicsOptions{ limits: PhysicsLimits{ maxBodies: 0; maxPolygonVerts: 64 } }, "maxBodies 0")
+	ExpectInvalidConfig(t, PhysicsOptions{ limits: PhysicsLimits{ maxBodies: 100; maxPolygonVerts: 2 } }, "maxPolygonVerts 2")
+
+	// Invalid Step dt values.
+	let sw = MustWorld(t, PhysicsOptions{})
+	match sw.Step(-1.0) {
+		.Ok(_) => t.Fail("Step(-1) must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "Step(-1) kind")
+	}
+	match sw.Step(NaN()) {
+		.Ok(_) => t.Fail("Step(NaN) must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "Step(NaN) kind")
+	}
+	match sw.Step(Inf()) {
+		.Ok(_) => t.Fail("Step(Inf) must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "Step(Inf) kind")
+	}
+}
+
+@Test
+fun TestAnalyticFreeFallDampingAndStepScheduling(t: ^testing.Test) {
+	let opts = PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		cellSize: 4.0
+	}
+	let w = MustWorld(t, opts)
+	var body = CircleBody(1, 0.0, 100.0, 0.5)
+	body.vel = vecmath.Vec2.New(1.0, 0.0)
+	body.mass = 2.0
+	MustAdd(t, w, body)
+	let frames = 60
+	var i = 0
+	for i < frames {
+		MustStep(t, w, 16.6667)
+		i += 1
+	}
+	let dt = 16.6667 / 1000.0
+	let total = frames as F64 * dt
+	let b = BodyOf(t, w, 1)
+	AssertNear(t, b.pos.x, 1.0 * total, 1e-9, "free fall x analytic")
+	AssertNear(t, b.pos.y, 100.0 - 0.5 * 9.81 * total * total, 1e-9, "free fall y analytic")
+	AssertNear(t, b.vel.x, 1.0, 1e-9, "free fall vx analytic")
+	AssertNear(t, b.vel.y, -9.81 * total, 1e-9, "free fall vy analytic")
+
+	// Linear damping: v_{n+1} = v_n / (1 + damping * dt) with zero gravity.
+	let dw = MustWorld(t, PhysicsOptions{ linearDamping: 1.0; fixedDtMs: 16.6667 })
+	var db = CircleBody(7, 0.0, 0.0, 0.5)
+	db.vel = vecmath.Vec2.New(10.0, 0.0)
+	MustAdd(t, dw, db)
+	var df = 0
+	for df < 60 {
+		MustStep(t, dw, 16.6667)
+		df += 1
+	}
+	let dampExpected = 10.0 * math.Pow(1.0 / (1.0 + 1.0 * dt), 60.0)
+	AssertNear(t, BodyOf(t, dw, 7).vel.x, dampExpected, 1e-9, "linear damping vx")
+	t.Assert(BodyOf(t, dw, 7).vel.x < 10.0, "damping reduces velocity")
+	AssertNear(t, BodyOf(t, dw, 7).vel.y, 0.0, 1e-12, "damping preserves zero vy")
+
+	// Fixed-step accumulator scheduling, maxSubSteps clamp, and zero-dt no-op.
+	let sw = MustWorld(t, PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -10.0)
+		fixedDtMs: 10.0
+		maxSubSteps: 2
+		cellSize: 4.0
+	})
+	MustAdd(t, sw, CircleBody(1, 0.0, 0.0, 0.5))
+	MustStep(t, sw, 0.0)
+	AssertNear(t, BodyOf(t, sw, 1).vel.y, 0.0, 1e-12, "Step(0) no-op")
+	MustStep(t, sw, 5.0)
+	AssertNear(t, BodyOf(t, sw, 1).vel.y, 0.0, 1e-12, "half-substep no motion")
+	AssertNear(t, sw.AccumulatorMs(), 5.0, 1e-12, "accumulator 5ms")
+	MustStep(t, sw, 4.999)
+	AssertNear(t, BodyOf(t, sw, 1).vel.y, 0.0, 1e-12, "below fixedDt no motion")
+	MustStep(t, sw, 0.002)
+	AssertNear(t, BodyOf(t, sw, 1).vel.y, -0.1, 1e-12, "one substep velocity")
+	AssertNear(t, sw.AccumulatorMs(), 0.001, 1e-9, "accumulator leftover")
+	MustStep(t, sw, 1000.0)
+	AssertNear(t, BodyOf(t, sw, 1).vel.y, -0.3, 1e-9, "maxSubSteps clamps to 2 substeps")
+	AssertNear(t, sw.AccumulatorMs(), 0.0, 1e-12, "backlog discarded deterministically")
+	MustStep(t, sw, 5.0)
+	AssertNear(t, BodyOf(t, sw, 1).vel.y, -0.3, 1e-12, "new partial accumulation")
+}
+
+@Test
+fun TestRestitutionFrictionAndStaticImmovability(t: ^testing.Test) {
+	let eValues: List[F64] = [0.5, 1.0]
+	var ei = 0
+	for ei < eValues.Len() {
+		let e = eValues[ei]
+		let w = MustWorld(t, PhysicsOptions{ fixedDtMs: 16.6667; cellSize: 2.0 })
+		var floor = AabbBody(1, 0.0, -1.0, 20.0, 1.0)
+		floor.isStatic = true
+		floor.mass = 0.0
+		floor.restitution = 0.0
+		floor.friction = 0.0
+		MustAdd(t, w, floor)
+		var ball = CircleBody(2, 0.0, 1.0, 0.5)
+		ball.vel = vecmath.Vec2.New(0.0, -10.0)
+		ball.restitution = e
+		ball.friction = 0.0
+		MustAdd(t, w, ball)
+		var bounced = false
+		var bounceVy = 0.0
+		var f = 0
+		for f < 30 {
+			MustStep(t, w, 16.6667)
+			let bb = BodyOf(t, w, 2)
+			if bb.vel.y > 0.0 {
+				bounced = true
+				bounceVy = bb.vel.y
+				break
+			}
+			f += 1
+		}
+		t.Assert(bounced, "ball must bounce at restitution " + e.ToString())
+		AssertNear(t, bounceVy, e * 10.0, 1e-6, "restitution bounce velocity")
+		ei += 1
+	}
+
+	// Coulomb friction slows sliding crate to rest; zero friction preserves vx.
+	let gw = MustWorld(t, PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		cellSize: 2.0
+	})
+	var floor = AabbBody(1, 0.0, -1.0, 20.0, 1.0)
+	floor.isStatic = true
+	floor.mass = 0.0
+	floor.restitution = 0.0
+	floor.friction = 0.8
+	MustAdd(t, gw, floor)
+	var crate = AabbBody(2, 0.0, 0.5, 0.5, 0.5)
+	crate.vel = vecmath.Vec2.New(5.0, 0.0)
+	crate.restitution = 0.0
+	crate.friction = 0.8
+	MustAdd(t, gw, crate)
+	var f = 0
+	for f < 120 {
+		MustStep(t, gw, 16.6667)
+		f += 1
+	}
+	let stopped = BodyOf(t, gw, 2)
+	t.Assert(math.Abs(stopped.vel.x) < 1e-9, "friction stops sliding vx")
+	t.Assert(math.IsFinite(stopped.vel.y), "friction resting vy finite")
+	let x0 = stopped.pos.x
+	var extra = 0
+	for extra < 10 {
+		MustStep(t, gw, 16.6667)
+		extra += 1
+	}
+	AssertNear(t, BodyOf(t, gw, 2).pos.x, x0, 1e-9, "box stays at rest")
+
+	let fw = MustWorld(t, PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		cellSize: 2.0
+	})
+	var ff = AabbBody(1, 0.0, -1.0, 20.0, 1.0)
+	ff.isStatic = true
+	ff.mass = 5.0
+	ff.restitution = 0.0
+	ff.friction = 0.0
+	MustAdd(t, fw, ff)
+	var slide = AabbBody(2, 0.0, 0.5, 0.5, 0.5)
+	slide.vel = vecmath.Vec2.New(5.0, 0.0)
+	slide.restitution = 0.0
+	slide.friction = 0.0
+	MustAdd(t, fw, slide)
+	var sf = 0
+	for sf < 30 {
+		MustStep(t, fw, 16.6667)
+		sf += 1
+	}
+	AssertNear(t, BodyOf(t, fw, 2).vel.x, 5.0, 1e-9, "frictionless slide keeps vx")
+	let floorAfter = BodyOf(t, fw, 1)
+	AssertVecNear(t, floorAfter.pos, 0.0, -1.0, 0.0, "static nonzero mass never moves")
+	AssertVecNear(t, floorAfter.vel, 0.0, 0.0, 0.0, "static velocity stays zero")
+
+	// Coincident dynamic circles: deterministic fallback normal, no NaN/Inf.
+	let cw = MustWorld(t, PhysicsOptions{ fixedDtMs: 16.6667; cellSize: 2.0 })
+	MustAdd(t, cw, CircleBody(10, 0.0, 0.0, 0.5))
+	MustAdd(t, cw, CircleBody(11, 0.0, 0.0, 0.5))
+	var cf = 0
+	for cf < 10 {
+		MustStep(t, cw, 16.6667)
+		let b10 = BodyOf(t, cw, 10)
+		let b11 = BodyOf(t, cw, 11)
+		t.Assert(math.IsFinite(b10.pos.x) && math.IsFinite(b10.pos.y) && math.IsFinite(b10.vel.x) && math.IsFinite(b10.vel.y), "coincident body 10 finite")
+		t.Assert(math.IsFinite(b11.pos.x) && math.IsFinite(b11.pos.y) && math.IsFinite(b11.vel.x) && math.IsFinite(b11.vel.y), "coincident body 11 finite")
+		cf += 1
+	}
+	let cs = cw.Contacts()
+	t.Assert(cs.Len() > 0, "coincident circles produce contacts")
+	var ci = 0
+	for ci < cs.Len() {
+		AssertUnit(t, cs[ci].normal, "coincident contact normal")
+		t.Assert(cs[ci].penetration >= 0.0 && math.IsFinite(cs[ci].penetration), "coincident contact pen finite")
+		ci += 1
+	}
+	let sep10 = BodyOf(t, cw, 10)
+	let sep11 = BodyOf(t, cw, 11)
+	t.Assert(sep11.pos.x - sep10.pos.x > 0.0, "coincident circles pushed apart along fallback axis")
+}
+
+@Test
+fun TestWorldContactNormalsFromFloorAndWall(t: ^testing.Test) {
+	// Floor (index 0) below crate: normal from floor to crate is (0, 1).
+	let w = MustWorld(t, PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		cellSize: 2.0
+	})
+	var floor = AabbBody(1, 0.0, -1.0, 20.0, 1.0)
+	floor.isStatic = true
+	floor.mass = 0.0
+	floor.restitution = 0.0
+	floor.friction = 0.3
+	MustAdd(t, w, floor)
+	var crate = AabbBody(2, 0.0, 0.5, 0.5, 0.5)
+	crate.restitution = 0.0
+	MustAdd(t, w, crate)
+	MustStep(t, w, 16.6667)
+	let cs = w.Contacts()
+	t.Assert(cs.Len() >= 1, "floor contact produced")
+	let c = cs[0]
+	t.Equal(c.a, 1)
+	t.Equal(c.b, 2)
+	AssertVecNear(t, c.normal, 0.0, 1.0, 1e-9, "floor->box normal")
+	t.Assert(c.penetration > 0.0, "floor contact penetration > 0")
+}

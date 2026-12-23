@@ -1,0 +1,198 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import vecmath
+
+fun BenchStepOk(w: ^World2d, dtMs: F64) {
+	match w.Step(dtMs) {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench Step failed: " + e.ToString())
+	}
+}
+
+fun BenchAdd(w: ^World2d, body: Body) {
+	match w.AddBody(body) {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench AddBody failed: " + e.ToString())
+	}
+}
+
+fun BenchArenaWorld(count: I64) -> ^World2d {
+	let opts = PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		maxSubSteps: 4
+		solverIterations: 6
+		cellSize: 2.0
+		linearDamping: 0.0
+	}
+	let w = match World2d.New(opts) {
+		.Ok(world) => world
+		.Err(e) => panic ("bench World2d.New failed: " + e.ToString())
+	}
+	BenchAdd(w, Body{
+		entity: 1000000
+		pos: vecmath.Vec2.New(0.0, -1.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 34.0; halfY: 1.0 }
+		mass: 0.0
+		restitution: 0.1
+		friction: 0.5
+		isStatic: true
+	})
+	BenchAdd(w, Body{
+		entity: 1000001
+		pos: vecmath.Vec2.New(-33.0, 18.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 1.5; halfY: 21.0 }
+		mass: 0.0
+		restitution: 0.1
+		friction: 0.5
+		isStatic: true
+	})
+	BenchAdd(w, Body{
+		entity: 1000002
+		pos: vecmath.Vec2.New(33.0, 18.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 1.5; halfY: 21.0 }
+		mass: 0.0
+		restitution: 0.1
+		friction: 0.5
+		isStatic: true
+	})
+	var k = 0
+	for k < count {
+		let col = k % 40
+		let row = k / 40
+		let x = -29.25 + col as F64 * 1.5
+		let y = 1.5 + row as F64 * 1.3
+		let r = 0.45 + (k % 5) as F64 * 0.02
+		let shape: Shape = if k % 2 == 0 { .Circle{ radius: r } } else { .Aabb{ halfX: r; halfY: r } }
+		BenchAdd(w, Body{
+			entity: k as I64
+			pos: vecmath.Vec2.New(x, y)
+			vel: vecmath.Vec2.Zero()
+			shape: shape
+			mass: 1.0
+			restitution: 0.1
+			friction: 0.5
+		})
+		k += 1
+	}
+	w
+}
+
+@Bench
+fun BenchStep500Bodies(b: ^testing.Bench) {
+	let w = BenchArenaWorld(500)
+	b.Iter(() => {
+		BenchStepOk(w, 16.6667)
+		b.Keep(w.ContactCount())
+	})
+}
+
+@Bench
+fun BenchBroadphase1000Bodies(b: ^testing.Bench) {
+	let poses: List[vecmath.Vec2] = []
+	let shapes: List[Shape] = []
+	var state: U64 = 20261223u64
+	var i = 0
+	for i < 1000 {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let ux = (state >> 11u64) as F64 / 9007199254740992.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let uy = (state >> 11u64) as F64 / 9007199254740992.0
+		poses.Push(vecmath.Vec2.New((ux - 0.5) * 120.0, (uy - 0.5) * 120.0))
+		if i % 2 == 0 {
+			shapes.Push(.Circle{ radius: 0.8 })
+		} else {
+			shapes.Push(.Aabb{ halfX: 0.8; halfY: 0.6 })
+		}
+		i += 1
+	}
+	let hash = SpatialHash.New(4.0)
+	b.Iter(() => {
+		let pairs = hash.FindPairsPacked(poses, shapes)
+		b.Keep(pairs.Len())
+	})
+}
+
+@Bench
+fun BenchOverlapPolygonSat(b: ^testing.Bench) {
+	let vertsA: List[vecmath.Vec2] = []
+	let vertsB: List[vecmath.Vec2] = []
+	var i = 0
+	for i < 6 {
+		let a = i as F64 * (2.0 * math.PI / 6.0)
+		vertsA.Push(vecmath.Vec2.New(math.Cos(a), math.Sin(a)))
+		i += 1
+	}
+	i = 0
+	for i < 8 {
+		let a = i as F64 * (2.0 * math.PI / 8.0)
+		vertsB.Push(vecmath.Vec2.New(math.Cos(a) * 0.9, math.Sin(a) * 0.9))
+		i += 1
+	}
+	let shapeA: Shape = .Polygon{ verts: vertsA }
+	let shapeB: Shape = .Polygon{ verts: vertsB }
+	let pa = vecmath.Vec2.New(0.0, 0.0)
+	let pb = vecmath.Vec2.New(0.35, 0.2)
+	b.Iter(() => { b.Keep(Collide(pa, shapeA, pb, shapeB)) })
+}
+
+@Bench
+fun BenchSolver200Contacts(b: ^testing.Bench) {
+	let count = 200
+	let poses: List[vecmath.Vec2] = []
+	let vels: List[vecmath.Vec2] = []
+	let invMasses: List[F64] = []
+	let restitutions: List[F64] = []
+	let frictions: List[F64] = []
+	let contactA: List[I64] = []
+	let contactB: List[I64] = []
+	let contactNx: List[F64] = []
+	let contactNy: List[F64] = []
+	let contactPen: List[F64] = []
+	let normalImpulses: List[F64] = []
+	let tangentImpulses: List[F64] = []
+	let velocityBias: List[F64] = []
+	let contactMu: List[F64] = []
+	var i = 0
+	for i < count {
+		let x = i as F64 * 1.1
+		poses.Push(vecmath.Vec2.New(x, 0.0))
+		poses.Push(vecmath.Vec2.New(x + 1.0, 0.0))
+		vels.Push(vecmath.Vec2.New(5.0, 0.0))
+		vels.Push(vecmath.Vec2.Zero())
+		invMasses.Push(1.0)
+		invMasses.Push(0.0)
+		restitutions.Push(0.0)
+		restitutions.Push(0.0)
+		frictions.Push(0.3)
+		frictions.Push(0.3)
+		contactA.Push(i * 2)
+		contactB.Push(i * 2 + 1)
+		contactNx.Push(1.0)
+		contactNy.Push(0.0)
+		contactPen.Push(0.01)
+		normalImpulses.Push(0.0)
+		tangentImpulses.Push(0.0)
+		velocityBias.Push(0.0)
+		contactMu.Push(0.0)
+		i += 1
+	}
+	let dt = 16.6667 / 1000.0
+	b.Iter(() => {
+		var k = 0
+		for k < count {
+			let x = k as F64 * 1.1
+			poses.Set(k * 2, vecmath.Vec2.New(x, 0.0))
+			poses.Set(k * 2 + 1, vecmath.Vec2.New(x + 1.0, 0.0))
+			vels.Set(k * 2, vecmath.Vec2.New(5.0, 0.0))
+			k += 1
+		}
+		SolveContacts(poses, vels, invMasses, restitutions, frictions, contactA, contactB, contactNx, contactNy, contactPen, normalImpulses, tangentImpulses, velocityBias, contactMu, 6, dt)
+		b.Keep(vels[0].x)
+	})
+}

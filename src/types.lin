@@ -1,0 +1,114 @@
+//! Public value types for `physics2d`: limits, options, shapes, bodies, and contacts.
+//!
+//! Positions and velocities are in world units and seconds (`Vec2`); timesteps and
+//! configuration durations are in milliseconds (`F64`). All geometry is 2D and
+//! rotation-free: `Body.pos` translates the body-local shape.
+
+import vecmath
+
+/// Hard resource limits enforced before inserting bodies or validating polygons.
+pub struct PhysicsLimits {
+	/// Maximum number of live bodies in a world.
+	pub maxBodies: I64 = 100000
+	/// Maximum polygon vertex count accepted for `Shape.Polygon`.
+	pub maxPolygonVerts: I64 = 64
+}
+
+def PhysicsLimits {
+	/// Returns the default limits (`maxBodies = 100000`, `maxPolygonVerts = 64`).
+	pub fun Default() -> PhysicsLimits {
+		PhysicsLimits{ maxBodies: 100000; maxPolygonVerts: 64 }
+	}
+}
+
+/// Deterministic simulation configuration injected into `World2d.New`.
+///
+/// `Step(dtMs)` accumulates caller-provided milliseconds and executes fixed
+/// substeps of `fixedDtMs` (at most `maxSubSteps` per call); no clock is read.
+pub struct PhysicsOptions {
+	/// Constant acceleration applied to dynamic bodies (world units / s^2).
+	pub gravity: vecmath.Vec2 = vecmath.Vec2.Zero()
+	/// Fixed simulation timestep in milliseconds (must be finite and `> 0`).
+	pub fixedDtMs: F64 = 16.6667
+	/// Maximum fixed substeps executed per `Step` call (discard excess backlog).
+	pub maxSubSteps: I64 = 4
+	/// Sequential impulse solver iterations per fixed substep.
+	pub solverIterations: I64 = 6
+	/// Spatial hash cell size in world units (must be finite and `> 0`).
+	pub cellSize: F64 = 64.0
+	/// Non-negative linear damping coefficient (`v *= 1 / (1 + linearDamping * dt)`).
+	pub linearDamping: F64 = 0.0
+	/// Resource limits for the world.
+	pub limits: PhysicsLimits = PhysicsLimits{}
+}
+
+def PhysicsOptions {
+	/// Returns the default options (`gravity = (0, 0)`, `fixedDtMs = 16.6667`, etc.).
+	pub fun Default() -> PhysicsOptions {
+		PhysicsOptions{}
+	}
+}
+
+/// Convex collision shape in body-local coordinates.
+pub enum Shape {
+	/// Circle centered at the body position with `radius > 0`.
+	Circle {
+		radius: F64
+	}
+	/// Axis-aligned rectangle centered at the body position with `halfX, halfY > 0`.
+	Aabb {
+		halfX: F64
+		halfY: F64
+	}
+	/// Strictly convex, counter-clockwise polygon with `3..=maxPolygonVerts` local vertices.
+	Polygon {
+		verts: List[vecmath.Vec2]
+	}
+}
+
+/// Rigid body state accepted by `AddBody`/`SetBody` and returned by `Body`.
+pub struct Body {
+	/// Caller-chosen unique identifier within a world.
+	pub entity: I64
+	/// Position of the shape origin in world coordinates.
+	pub pos: vecmath.Vec2
+	/// Linear velocity in world units per second.
+	pub vel: vecmath.Vec2
+	/// Validated local convex shape.
+	pub shape: Shape
+	/// Mass in kilograms (must be finite; dynamic bodies require `mass > 0`).
+	pub mass: F64
+	/// Restitution coefficient in `[0, 1]` (combined per contact as `max`).
+	pub restitution: F64 = 0.2
+	/// Coulomb friction coefficient in `[0, 1]` (combined per contact as `sqrt(fa * fb)`).
+	pub friction: F64 = 0.3
+	/// Static bodies have infinite mass and never move (`mass >= 0` allowed).
+	pub isStatic: Bool = false
+}
+
+/// Contact produced by a narrowphase collision test or solver step.
+///
+/// `normal` is a unit vector pointing from body `a` to body `b`;
+/// `penetration` is the non-negative overlap depth along `normal`.
+pub struct Contact {
+	pub a: I64
+	pub b: I64
+	pub normal: vecmath.Vec2
+	pub penetration: F64
+}
+
+/// Result of a pure narrowphase collision query between two shapes.
+pub struct Collision {
+	/// `true` when the shapes overlap with strictly positive penetration.
+	pub hit: Bool
+	/// Unit normal pointing from shape A to shape B (`(0, 0)` when `!hit`).
+	pub normal: vecmath.Vec2
+	/// Overlap depth along `normal` (`0.0` when `!hit`).
+	pub penetration: F64
+}
+
+/// Canonical broadphase candidate pair of dense body indices (`a < b`).
+pub struct BroadphasePair {
+	pub a: I64
+	pub b: I64
+}

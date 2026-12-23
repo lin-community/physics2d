@@ -1,0 +1,44 @@
+//! Structured error kinds and diagnostics for `physics2d`.
+
+/// Classification of failures returned by world configuration, body management, and stepping.
+pub enum PhysicsErrorKind {
+	/// A body with the same entity id is already present in the world.
+	DuplicateBody
+	/// A body or shape failed validation (mass, extents, polygon winding/convexity, finiteness, ranges).
+	InvalidBody
+	/// The world/step configuration or injected timestep is invalid.
+	InvalidConfig
+	/// The configured body or polygon vertex limit was exceeded.
+	LimitExceeded
+}
+
+def PhysicsErrorKind {
+	/// Returns the canonical machine-friendly kind name.
+	pub fun ToString(self) -> String {
+		match self {
+			.DuplicateBody => "DuplicateBody"
+			.InvalidBody => "InvalidBody"
+			.InvalidConfig => "InvalidConfig"
+			.LimitExceeded => "LimitExceeded"
+		}
+	}
+}
+
+/// Structured error returned by fallible `physics2d` operations.
+pub struct PhysicsError {
+	pub kind: PhysicsErrorKind
+	pub message: String
+}
+
+def PhysicsError {
+	/// Creates a structured error with the given kind and message.
+	pub fun New(kind: PhysicsErrorKind, message: String) -> PhysicsError {
+		PhysicsError{ kind: kind; message: message }
+	}
+
+	/// Formats the error as `"physics2d: <Kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "physics2d: " + self.kind.ToString() }
+		"physics2d: " + self.kind.ToString() + ": " + self.message
+	}
+}
