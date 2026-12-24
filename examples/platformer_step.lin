@@ -1,0 +1,144 @@
+//! Example: fixed-timestep 2D platformer simulation step using `physics2d`.
+
+import core.math
+import physics2d
+import vecmath
+
+const ENTITY_GROUND: I64 = 1
+const ENTITY_LEDGE: I64 = 2
+const ENTITY_PLAYER: I64 = 10
+const ENTITY_BALL: I64 = 11
+
+fun RunPlatformer() -> Result[String, physics2d.PhysicsError] {
+	let opts = physics2d.PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		maxSubSteps: 4
+		solverIterations: 8
+		cellSize: 4.0
+		linearDamping: 0.05
+		limits: physics2d.PhysicsLimits.Default()
+	}
+	let world = try physics2d.World2d.New(opts)
+
+	// Static ground slab whose top surface sits at y = 0.0.
+	try world.AddBody(physics2d.Body{
+		entity: ENTITY_GROUND
+		pos: vecmath.Vec2.New(0.0, -1.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 25.0; halfY: 1.0 }
+		mass: 0.0
+		restitution: 0.1
+		friction: 0.6
+		isStatic: true
+	})
+
+	// Static elevated platform.
+	try world.AddBody(physics2d.Body{
+		entity: ENTITY_LEDGE
+		pos: vecmath.Vec2.New(6.0, 2.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 4.0; halfY: 0.5 }
+		mass: 0.0
+		restitution: 0.0
+		friction: 0.5
+		isStatic: true
+	})
+
+	// Dynamic player bounding box dropped onto the floor with horizontal speed.
+	try world.AddBody(physics2d.Body{
+		entity: ENTITY_PLAYER
+		pos: vecmath.Vec2.New(0.0, 4.0)
+		vel: vecmath.Vec2.New(1.5, 0.0)
+		shape: .Aabb{ halfX: 0.5; halfY: 0.9 }
+		mass: 1.0
+		restitution: 0.0
+		friction: 0.4
+	})
+
+	// Dynamic bouncing ball.
+	try world.AddBody(physics2d.Body{
+		entity: ENTITY_BALL
+		pos: vecmath.Vec2.New(2.5, 5.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 0.6
+		restitution: 0.55
+		friction: 0.2
+	})
+
+	// Advance 90 frames (~1.5 seconds).
+	var peakContacts: I64 = 0
+	var frame = 0
+	for frame < 90 {
+		try world.Step(16.6667)
+		if world.ContactCount() > peakContacts {
+			peakContacts = world.ContactCount()
+		}
+		frame += 1
+	}
+
+	let player = match world.Body(ENTITY_PLAYER) {
+		.Some(b) => b
+		.None => {
+			return .Err(physics2d.PhysicsError.New(.InvalidBody, "player missing"))
+		}
+	}
+	let ball = match world.Body(ENTITY_BALL) {
+		.Some(b) => b
+		.None => {
+			return .Err(physics2d.PhysicsError.New(.InvalidBody, "ball missing"))
+		}
+	}
+
+	if peakContacts == 0 {
+		return .Err(physics2d.PhysicsError.New(.InvalidConfig, "expected floor contacts"))
+	}
+	if !math.IsFinite(player.pos.x) || !math.IsFinite(player.pos.y) || player.pos.y < 0.7 {
+		return .Err(physics2d.PhysicsError.New(.InvalidBody, "player fell through ground"))
+	}
+	if !math.IsFinite(ball.pos.y) || ball.pos.y < 0.3 {
+		return .Err(physics2d.PhysicsError.New(.InvalidBody, "ball fell through ground"))
+	}
+
+	// Trigger a jump impulse and advance 15 frames.
+	let yBeforeJump = player.pos.y
+	var jumping = player
+	jumping.vel = vecmath.Vec2.New(jumping.vel.x, 6.5)
+	try world.SetBody(jumping)
+	var j = 0
+	for j < 15 {
+		try world.Step(16.6667)
+		j += 1
+	}
+	let afterJump = match world.Body(ENTITY_PLAYER) {
+		.Some(b) => b
+		.None => {
+			return .Err(physics2d.PhysicsError.New(.InvalidBody, "player missing after jump"))
+		}
+	}
+	if afterJump.pos.y <= yBeforeJump {
+		return .Err(physics2d.PhysicsError.New(.InvalidBody, "jump did not elevate player"))
+	}
+
+	// Direct narrowphase check: overlapping circle and AABB.
+	let hit = physics2d.Collide(vecmath.Vec2.New(0.0, 0.4), .Circle{ radius: 0.5 }, vecmath.Vec2.New(0.0, -1.0), .Aabb{ halfX: 2.0; halfY: 1.0 })
+	if !hit.hit {
+		return .Err(physics2d.PhysicsError.New(.InvalidConfig, "expected narrowphase overlap"))
+	}
+
+	.Ok("platformer_step ok: bodies=${world.BodyCount()} peak_contacts=${peakContacts} landed_y=${yBeforeJump} jumped_y=${afterJump.pos.y}")
+}
+
+pub fun Main() -> I64 {
+	match RunPlatformer() {
+		.Ok(summary) => {
+			Println(summary)
+			0
+		}
+		.Err(e) => {
+			Println("platformer_step error: " + e.ToString())
+			1
+		}
+	}
+}
