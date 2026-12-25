@@ -65,7 +65,14 @@ fun StressRandomBodies(seed: U64) -> List[Body] {
 	bodies
 }
 
-fun StressCompareBroadphase(t: ^testing.Test, bodies: List[Body], cellSize: F64, expectOversized: Bool, brute: Map[I64, Bool], bruteCount: I64) {
+fun StressCompareBroadphase(
+	t: ^testing.Test,
+	bodies: List[Body],
+	cellSize: F64,
+	expectOversized: Bool,
+	brute: Map[I64, Bool],
+	bruteCount: I64
+) {
 	let n = bodies.Len()
 	let hash = SpatialHash.New(cellSize)
 	let pairs = hash.FindPairs(bodies)
@@ -231,7 +238,11 @@ fun MakeStressWorld() -> ^World2d {
 		let x = -109.45 + col as F64 * 1.1
 		let y = 0.8 + row as F64 * 1.2
 		let r = 0.45 + (k % 5) as F64 * 0.02
-		let shape: Shape = if k % 2 == 0 { .Circle{ radius: r } } else { .Aabb{ halfX: r; halfY: r } }
+		let shape: Shape = if k % 2 == 0 {
+			.Circle{ radius: r }
+		} else {
+			.Aabb{ halfX: r; halfY: r }
+		}
 		StressAdd(w, Body{
 			entity: k as I64
 			pos: vecmath.Vec2.New(x, y)
@@ -345,7 +356,11 @@ fun WorkerSim(worker: I64) -> I64 {
 		let row = k / 8
 		let x = -4.2 + col as F64 * 1.2 + worker as F64 * 0.001
 		let y = 1.5 + row as F64 * 1.2
-		let shape: Shape = if k % 2 == 0 { .Circle{ radius: 0.45 } } else { .Aabb{ halfX: 0.45; halfY: 0.45 } }
+		let shape: Shape = if k % 2 == 0 {
+			.Circle{ radius: 0.45 }
+		} else {
+			.Aabb{ halfX: 0.45; halfY: 0.45 }
+		}
 		let res = w.AddBody(Body{
 			entity: k as I64
 			pos: vecmath.Vec2.New(x, y)
@@ -378,7 +393,8 @@ fun WorkerSim(worker: I64) -> I64 {
 	for e < 40 {
 		match w.Body(e as I64) {
 			.Some(b) => {
-				if !math.IsFinite(b.pos.x) || !math.IsFinite(b.pos.y) || !math.IsFinite(b.vel.x) || !math.IsFinite(b.vel.y) {
+				if !math.IsFinite(b.pos.x) || !math.IsFinite(b.pos.y) ||
+						!math.IsFinite(b.vel.x) || !math.IsFinite(b.vel.y) {
 					bad += 1
 				}
 			}

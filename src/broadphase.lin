@@ -46,13 +46,13 @@ fun CellCoord(v: F64, cellSize: F64) -> I64 {
 
 @NoGC
 fun CellKey(cx: I64, cy: I64) -> I64 {
-	cx + CELL_COORD_BIAS << 32 | cy + CELL_COORD_BIAS
+	((cx + CELL_COORD_BIAS) << 32) | cy + CELL_COORD_BIAS
 }
 
 @NoGC
 fun HashKey(key: I64) -> I64 {
 	let h = key as U64 * 0x9E3779B97F4A7C15u64
-	let m = h ^ h >> 32u64
+	let m = h ^ (h >> 32u64)
 	(m & 0x7FFFFFFFFFFFFFFFu64) as I64
 }
 
@@ -70,8 +70,12 @@ fun CellRangeOf(bb: vecmath.Aabb2, cellSize: F64) -> CellRange {
 fun IsOversizedRange(range: CellRange) -> Bool {
 	let nx = range.maxX - range.minX + 1
 	let ny = range.maxY - range.minY + 1
-	if nx > MAX_CELL_SPAN || ny > MAX_CELL_SPAN { return true }
-	if nx <= 0 || ny <= 0 { return true }
+	if nx > MAX_CELL_SPAN || ny > MAX_CELL_SPAN {
+		return true
+	}
+	if nx <= 0 || ny <= 0 {
+		return true
+	}
 	nx * ny > MAX_CELLS_PER_BODY
 }
 
@@ -86,6 +90,8 @@ pub struct SpatialHash {
 	oversized: List[I64]
 	bigFlags: List[Bool]
 	aabbs: List[vecmath.Aabb2]
+	ranges: List[CellRange]
+	bucketInTouched: List[Bool]
 	stamps: List[I64]
 	stampId: I64
 	pairs: List[BroadphasePair]
@@ -94,7 +100,11 @@ pub struct SpatialHash {
 def SpatialHash {
 	/// Creates a spatial hash; non-finite or non-positive `cellSize` falls back to `64.0`.
 	pub fun New(cellSize: F64) -> ^SpatialHash {
-		let cs = if math.IsFinite(cellSize) && cellSize > 0.0 { cellSize } else { 64.0 }
+		let cs = if math.IsFinite(cellSize) && cellSize > 0.0 {
+			cellSize
+		} else {
+			64.0
+		}
 		let keys: List[I64] = []
 		let vals: List[I64] = []
 		var i = 0
@@ -113,6 +123,8 @@ def SpatialHash {
 			oversized: []
 			bigFlags: []
 			aabbs: []
+			ranges: []
+			bucketInTouched: []
 			stamps: []
 			stampId: 0
 			pairs: []
@@ -130,11 +142,13 @@ def SpatialHash {
 			i += 1
 		}
 		self.bucketLists.Clear()
+		self.bucketInTouched.Clear()
 		self.cellCount = 0
 		self.touched.Clear()
 		self.oversized.Clear()
 		self.bigFlags.Clear()
 		self.aabbs.Clear()
+		self.ranges.Clear()
 		self.stamps.Clear()
 		self.stampId = 0
 		self.pairs.Clear()
@@ -180,11 +194,14 @@ def SpatialHash {
 		var slot = HashKey(key) & mask
 		for {
 			let k = self.cellKeys[slot]
-			if k == key { return self.cellVals[slot] }
+			if k == key {
+				return self.cellVals[slot]
+			}
 			if k == -1 {
 				let bid = self.bucketLists.Len()
 				let bucket: List[I64] = []
 				self.bucketLists.Push(bucket)
+				self.bucketInTouched.Push(false)
 				self.cellKeys[slot] = key
 				self.cellVals[slot] = bid
 				self.cellCount += 1
@@ -200,11 +217,139 @@ def SpatialHash {
 		var slot = HashKey(key) & mask
 		for {
 			let k = self.cellKeys[slot]
-			if k == key { return self.cellVals[slot] }
-			if k == -1 { return -1 }
+			if k == key {
+				return self.cellVals[slot]
+			}
+			if k == -1 {
+				return -1
+			}
 			slot = slot + 1 & mask
 		}
 		-1
+	}
+
+	fun InsertBodyIntoCells(var self, idx: I64, range: CellRange, big: Bool) {
+		if big {
+			self.oversized.Push(idx)
+			return
+		}
+		var cy = range.minY
+		for cy <= range.maxY {
+			var cx = range.minX
+			for cx <= range.maxX {
+				let key = CellKey(cx, cy)
+				let bid = self.GetOrCreateBucket(key)
+				let bucket = self.bucketLists[bid]
+				if !self.bucketInTouched[bid] {
+					self.bucketInTouched[bid] = true
+					self.touched.Push(bid)
+				}
+				bucket.Push(idx)
+				cx += 1
+			}
+			cy += 1
+		}
+	}
+
+	fun RemoveBodyFromCells(var self, idx: I64, range: CellRange, big: Bool) {
+		if big {
+			var oi = 0
+			let on = self.oversized.Len()
+			for oi < on {
+				if self.oversized[oi] == idx {
+					let lastIdx = on - 1
+					if oi != lastIdx {
+						self.oversized[oi] = self.oversized[lastIdx]
+					}
+					_ = self.oversized.Pop()
+					return
+				}
+				oi += 1
+			}
+			return
+		}
+		var cy = range.minY
+		for cy <= range.maxY {
+			var cx = range.minX
+			for cx <= range.maxX {
+				let bid = self.FindBucket(CellKey(cx, cy))
+				if bid >= 0 {
+					let bucket = self.bucketLists[bid]
+					var bi = 0
+					let bn = bucket.Len()
+					for bi < bn {
+						if bucket[bi] == idx {
+							let lastIdx = bn - 1
+							if bi != lastIdx {
+								bucket[bi] = bucket[lastIdx]
+							}
+							_ = bucket.Pop()
+							break
+						}
+						bi += 1
+					}
+				}
+				cx += 1
+			}
+			cy += 1
+		}
+	}
+
+	/// Appends a single body AABB incrementally so queries stay valid before `FindPairsPacked`.
+	pub fun PushBody(var self, aabb: vecmath.Aabb2) {
+		let idx = self.aabbs.Len()
+		let range = CellRangeOf(aabb, self.cellSize)
+		let big = IsOversizedRange(range)
+		self.aabbs.Push(aabb)
+		self.ranges.Push(range)
+		self.bigFlags.Push(big)
+		self.stamps.Push(0)
+		self.InsertBodyIntoCells(idx, range, big)
+	}
+
+	/// Incrementally updates a body's AABB and cell membership if its cell range changed.
+	pub fun UpdateBody(var self, idx: I64, aabb: vecmath.Aabb2) {
+		if idx < 0 || idx >= self.aabbs.Len() {
+			return
+		}
+		let oldRange = self.ranges[idx]
+		let oldBig = self.bigFlags[idx]
+		let newRange = CellRangeOf(aabb, self.cellSize)
+		let newBig = IsOversizedRange(newRange)
+		self.aabbs[idx] = aabb
+		if newBig == oldBig && newRange.minX == oldRange.minX &&
+				newRange.maxX == oldRange.maxX && newRange.minY == oldRange.minY &&
+				newRange.maxY == oldRange.maxY {
+			return
+		}
+		self.RemoveBodyFromCells(idx, oldRange, oldBig)
+		self.ranges[idx] = newRange
+		self.bigFlags[idx] = newBig
+		self.InsertBodyIntoCells(idx, newRange, newBig)
+	}
+
+	/// Swap-removes dense body index `idx` while keeping remaining indices synchronized.
+	pub fun SwapRemoveBody(var self, idx: I64) {
+		let last = self.aabbs.Len() - 1
+		if idx < 0 || idx > last {
+			return
+		}
+		self.RemoveBodyFromCells(idx, self.ranges[idx], self.bigFlags[idx])
+		if idx != last {
+			let lastAabb = self.aabbs[last]
+			let lastRange = self.ranges[last]
+			let lastBig = self.bigFlags[last]
+			self.RemoveBodyFromCells(last, lastRange, lastBig)
+			self.aabbs[idx] = lastAabb
+			self.ranges[idx] = lastRange
+			self.bigFlags[idx] = lastBig
+			self.stamps[idx] = 0
+			self.InsertBodyIntoCells(idx, lastRange, lastBig)
+		}
+		_ = self.aabbs.Pop()
+		_ = self.ranges.Pop()
+		_ = self.bigFlags.Pop()
+		_ = self.stamps.Pop()
 	}
 
 	/// Convenience wrapper that computes pairs directly from a `List[Body]`.
@@ -233,6 +378,7 @@ def SpatialHash {
 		for ti < tn {
 			let bid = self.touched[ti]
 			self.bucketLists[bid].Clear()
+			self.bucketInTouched[bid] = false
 			ti += 1
 		}
 		self.touched.Clear()
@@ -241,11 +387,22 @@ def SpatialHash {
 		let pn = poses.Len()
 		let sn = shapes.Len()
 		let n = if pn < sn { pn } else { sn }
-		if n <= 0 { return self.pairs }
+		if n <= 0 {
+			return self.pairs
+		}
 
 		// Grow reusable per-body scratch storage monotonically.
+		let emptyRange = CellRange{
+			minX: 0
+			maxX: 0
+			minY: 0
+			maxY: 0
+		}
 		for self.aabbs.Len() < n {
 			self.aabbs.Push(vecmath.Aabb2.New(vecmath.Vec2.Zero(), vecmath.Vec2.Zero()))
+		}
+		for self.ranges.Len() < n {
+			self.ranges.Push(emptyRange)
 		}
 		for self.stamps.Len() < n {
 			self.stamps.Push(0)
@@ -254,38 +411,20 @@ def SpatialHash {
 			self.bigFlags.Push(false)
 		}
 
-		// Pass 1: compute AABBs, classify oversized bodies, populate cell buckets.
+		// Pass 1: compute AABBs, cache cell ranges, classify oversized bodies, populate buckets.
 		var i = 0
 		for i < n {
 			let aabb = ShapeAabb(poses[i], shapes[i])
 			self.aabbs[i] = aabb
 			let range = CellRangeOf(aabb, self.cellSize)
+			self.ranges[i] = range
 			let big = IsOversizedRange(range)
 			self.bigFlags[i] = big
-			if big {
-				self.oversized.Push(i)
-			} else {
-				var cy = range.minY
-				for cy <= range.maxY {
-					var cx = range.minX
-					for cx <= range.maxX {
-						let key = CellKey(cx, cy)
-						let bid = self.GetOrCreateBucket(key)
-						let bucket = self.bucketLists[bid]
-						if bucket.Len() == 0 {
-							self.touched.Push(bid)
-						}
-						bucket.Push(i)
-						cx += 1
-					}
-					cy += 1
-				}
-			}
+			self.InsertBodyIntoCells(i, range, big)
 			i += 1
 		}
 
-		// Pass 2: non-oversized pairs. Outer i ascending, bucket entries j > i,
-		// deduped per outer body with stamps (multi-cell overlap emits once).
+		// Pass 2: non-oversized pairs. Reuse cached ranges from Pass 1.
 		i = 0
 		for i < n {
 			if !self.bigFlags[i] {
@@ -299,7 +438,7 @@ def SpatialHash {
 					self.stampId = 1
 				}
 				let stamp = self.stampId
-				let range = CellRangeOf(self.aabbs[i], self.cellSize)
+				let range = self.ranges[i]
 				var cy = range.minY
 				for cy <= range.maxY {
 					var cx = range.minX

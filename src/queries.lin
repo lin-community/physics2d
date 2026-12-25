@@ -1,0 +1,430 @@
+//! `@NoGC` analytic 2D ray intersection kernels (Circle, AABB, convex CCW Polygon)
+//! and deterministic sorting helpers for spatial queries.
+
+import core.math
+import vecmath
+
+struct RayShapeHit {
+	hit: Bool
+	point: vecmath.Vec2
+	normal: vecmath.Vec2
+	distance: F64
+}
+
+@NoGC
+fun NoRayHit() -> RayShapeHit {
+	RayShapeHit{
+		hit: false
+		point: vecmath.Vec2.Zero()
+		normal: vecmath.Vec2.Zero()
+		distance: 0.0
+	}
+}
+
+@NoGC
+fun NormalizeRayDir(dir: vecmath.Vec2) -> ?vecmath.Vec2 {
+	if !math.IsFinite(dir.x) || !math.IsFinite(dir.y) {
+		return .None
+	}
+	let u = dir.Normalize()
+	if !math.IsFinite(u.x) || !math.IsFinite(u.y) {
+		return .None
+	}
+	if u.x == 0.0 && u.y == 0.0 {
+		return .None
+	}
+	.Some(u)
+}
+
+@NoGC
+fun IsFiniteAabb(bb: vecmath.Aabb2) -> Bool {
+	math.IsFinite(bb.min.x) && math.IsFinite(bb.min.y) && math.IsFinite(bb.max.x) &&
+		math.IsFinite(bb.max.y) && bb.min.x <= bb.max.x && bb.min.y <= bb.max.y
+}
+
+/// Fast slab test returning `true` if ray `(origin, unitDir)` intersects `bb` within `[0, maxDist]`.
+@NoGC
+fun RayIntersectsAabb(origin: vecmath.Vec2, unitDir: vecmath.Vec2, maxDist: F64, bb: vecmath.Aabb2) -> Bool {
+	var tMin = 0.0
+	var tMax = maxDist
+	if unitDir.x == 0.0 {
+		if origin.x < bb.min.x || origin.x > bb.max.x {
+			return false
+		}
+	} else {
+		let invX = 1.0 / unitDir.x
+		if !math.IsFinite(invX) {
+			if origin.x < bb.min.x || origin.x > bb.max.x {
+				return false
+			}
+		} else {
+			var t1 = (bb.min.x - origin.x) * invX
+			var t2 = (bb.max.x - origin.x) * invX
+			if t1 > t2 {
+				let tmp = t1
+				t1 = t2
+				t2 = tmp
+			}
+			if t1 > tMin {
+				tMin = t1
+			}
+			if t2 < tMax {
+				tMax = t2
+			}
+			if tMin > tMax {
+				return false
+			}
+		}
+	}
+	if unitDir.y == 0.0 {
+		if origin.y < bb.min.y || origin.y > bb.max.y {
+			return false
+		}
+	} else {
+		let invY = 1.0 / unitDir.y
+		if !math.IsFinite(invY) {
+			if origin.y < bb.min.y || origin.y > bb.max.y {
+				return false
+			}
+		} else {
+			var t1 = (bb.min.y - origin.y) * invY
+			var t2 = (bb.max.y - origin.y) * invY
+			if t1 > t2 {
+				let tmp = t1
+				t1 = t2
+				t2 = tmp
+			}
+			if t1 > tMin {
+				tMin = t1
+			}
+			if t2 < tMax {
+				tMax = t2
+			}
+			if tMin > tMax {
+				return false
+			}
+		}
+	}
+	tMin <= tMax && tMax >= 0.0 && tMin <= maxDist
+}
+
+@NoGC
+fun RaycastCircle(
+	origin: vecmath.Vec2,
+	unitDir: vecmath.Vec2,
+	maxDist: F64,
+	center: vecmath.Vec2,
+	radius: F64
+) -> RayShapeHit {
+	let ocx = origin.x - center.x
+	let ocy = origin.y - center.y
+	let rSq = radius * radius
+	let c = ocx * ocx + ocy * ocy - rSq
+	if c <= 0.0 {
+		return RayShapeHit{
+			hit: true
+			point: origin
+			normal: vecmath.Vec2.New(-unitDir.x, -unitDir.y)
+			distance: 0.0
+		}
+	}
+	let b = ocx * unitDir.x + ocy * unitDir.y
+	if b > 0.0 {
+		return NoRayHit()
+	}
+	// Use closest-approach distance squared to preserve precision for distant/grazing rays.
+	let tClosest = -b
+	if !math.IsFinite(tClosest) {
+		return NoRayHit()
+	}
+	let dcx = ocx + unitDir.x * tClosest
+	let dcy = ocy + unitDir.y * tClosest
+	let dSq = dcx * dcx + dcy * dcy
+	if !math.IsFinite(dSq) || dSq > rSq {
+		return NoRayHit()
+	}
+	var thcSq = rSq - dSq
+	if thcSq < 0.0 {
+		thcSq = 0.0
+	}
+	var t = tClosest - math.Sqrt(thcSq)
+	if t < 0.0 {
+		t = 0.0
+	}
+	if !math.IsFinite(t) || t > maxDist {
+		return NoRayHit()
+	}
+	let px = origin.x + unitDir.x * t
+	let py = origin.y + unitDir.y * t
+	let nxRaw = px - center.x
+	let nyRaw = py - center.y
+	var n = vecmath.Vec2.New(nxRaw, nyRaw).Normalize()
+	if !math.IsFinite(n.x) || !math.IsFinite(n.y) || (n.x == 0.0 && n.y == 0.0) {
+		n = vecmath.Vec2.New(-unitDir.x, -unitDir.y)
+	} else if n.x * unitDir.x + n.y * unitDir.y > 0.0 {
+		n = vecmath.Vec2.New(-n.x, -n.y)
+	}
+	RayShapeHit{
+		hit: true
+		point: vecmath.Vec2.New(px, py)
+		normal: n
+		distance: t
+	}
+}
+
+@NoGC
+fun RaycastAabb(
+	origin: vecmath.Vec2,
+	unitDir: vecmath.Vec2,
+	maxDist: F64,
+	center: vecmath.Vec2,
+	halfX: F64,
+	halfY: F64
+) -> RayShapeHit {
+	let minX = center.x - halfX
+	let maxX = center.x + halfX
+	let minY = center.y - halfY
+	let maxY = center.y + halfY
+	if origin.x >= minX && origin.x <= maxX && origin.y >= minY && origin.y <= maxY {
+		return RayShapeHit{
+			hit: true
+			point: origin
+			normal: vecmath.Vec2.New(-unitDir.x, -unitDir.y)
+			distance: 0.0
+		}
+	}
+	var tMin = 0.0
+	var tMax = maxDist
+	var hitNx = -unitDir.x
+	var hitNy = -unitDir.y
+	if unitDir.x == 0.0 {
+		if origin.x < minX || origin.x > maxX {
+			return NoRayHit()
+		}
+	} else {
+		let invX = 1.0 / unitDir.x
+		if !math.IsFinite(invX) {
+			if origin.x < minX || origin.x > maxX {
+				return NoRayHit()
+			}
+		} else {
+			var t1 = (minX - origin.x) * invX
+			var t2 = (maxX - origin.x) * invX
+			var nx = -1.0
+			if t1 > t2 {
+				let tmp = t1
+				t1 = t2
+				t2 = tmp
+				nx = 1.0
+			}
+			if t1 > tMin {
+				tMin = t1
+				hitNx = nx
+				hitNy = 0.0
+			}
+			if t2 < tMax {
+				tMax = t2
+			}
+			if tMin > tMax {
+				return NoRayHit()
+			}
+		}
+	}
+	if unitDir.y == 0.0 {
+		if origin.y < minY || origin.y > maxY {
+			return NoRayHit()
+		}
+	} else {
+		let invY = 1.0 / unitDir.y
+		if !math.IsFinite(invY) {
+			if origin.y < minY || origin.y > maxY {
+				return NoRayHit()
+			}
+		} else {
+			var t1 = (minY - origin.y) * invY
+			var t2 = (maxY - origin.y) * invY
+			var ny = -1.0
+			if t1 > t2 {
+				let tmp = t1
+				t1 = t2
+				t2 = tmp
+				ny = 1.0
+			}
+			if t1 > tMin {
+				tMin = t1
+				hitNx = 0.0
+				hitNy = ny
+			}
+			if t2 < tMax {
+				tMax = t2
+			}
+			if tMin > tMax {
+				return NoRayHit()
+			}
+		}
+	}
+	if !math.IsFinite(tMin) || tMin < 0.0 || tMin > maxDist {
+		return NoRayHit()
+	}
+	let px = origin.x + unitDir.x * tMin
+	let py = origin.y + unitDir.y * tMin
+	RayShapeHit{
+		hit: true
+		point: vecmath.Vec2.New(px, py)
+		normal: vecmath.Vec2.New(hitNx, hitNy)
+		distance: tMin
+	}
+}
+
+@NoGC
+fun RaycastPolygon(
+	origin: vecmath.Vec2,
+	unitDir: vecmath.Vec2,
+	maxDist: F64,
+	pos: vecmath.Vec2,
+	verts: List[vecmath.Vec2]
+) -> RayShapeHit {
+	let n = verts.Len()
+	if n < 3 {
+		return NoRayHit()
+	}
+	var tEnter = 0.0
+	var tExit = maxDist
+	var enterNx = -unitDir.x
+	var enterNy = -unitDir.y
+	var i = 0
+	for i < n {
+		let a = verts[i]
+		let next = if i + 1 < n { i + 1 } else { 0 }
+		let b = verts[next]
+		let v0x = pos.x + a.x
+		let v0y = pos.y + a.y
+		let ex = b.x - a.x
+		let ey = b.y - a.y
+		let lenSq = ex * ex + ey * ey
+		if lenSq > 0.0 {
+			let invLen = 1.0 / math.Sqrt(lenSq)
+			// Outward unit normal of CCW edge (a -> b).
+			let nx = ey * invLen
+			let ny = -ex * invLen
+			let num = (v0x - origin.x) * nx + (v0y - origin.y) * ny
+			let denom = unitDir.x * nx + unitDir.y * ny
+			if denom == 0.0 {
+				if num < 0.0 {
+					return NoRayHit()
+				}
+			} else {
+				let t = num / denom
+				if !math.IsFinite(t) {
+					if num < 0.0 {
+						return NoRayHit()
+					}
+				} else if denom < 0.0 {
+					if t > tEnter {
+						tEnter = t
+						enterNx = nx
+						enterNy = ny
+					}
+				} else {
+					if t < tExit {
+						tExit = t
+					}
+				}
+				if tEnter > tExit {
+					return NoRayHit()
+				}
+			}
+		}
+		i += 1
+	}
+	if !math.IsFinite(tEnter) || tEnter < 0.0 || tEnter > maxDist {
+		return NoRayHit()
+	}
+	let px = origin.x + unitDir.x * tEnter
+	let py = origin.y + unitDir.y * tEnter
+	RayShapeHit{
+		hit: true
+		point: vecmath.Vec2.New(px, py)
+		normal: vecmath.Vec2.New(enterNx, enterNy)
+		distance: tEnter
+	}
+}
+
+@NoGC
+fun RaycastShape(
+	origin: vecmath.Vec2,
+	unitDir: vecmath.Vec2,
+	maxDist: F64,
+	pos: vecmath.Vec2,
+	shape: Shape
+) -> RayShapeHit {
+	match shape {
+		.Circle{ radius } => RaycastCircle(origin, unitDir, maxDist, pos, radius)
+		.Aabb{ halfX; halfY } => RaycastAabb(origin, unitDir, maxDist, pos, halfX, halfY)
+		.Polygon{ verts } => RaycastPolygon(origin, unitDir, maxDist, pos, verts)
+	}
+}
+
+/// In-place ascending heapsort (`O(K log K)` worst-case, zero heap allocations).
+@NoGC
+fun SortI64Ascending(xs: List[I64]) {
+	let n = xs.Len()
+	if n <= 1 {
+		return
+	}
+	if n <= 24 {
+		var i = 1
+		for i < n {
+			let key = xs[i]
+			var j = i - 1
+			for j >= 0 && xs[j] > key {
+				xs[j + 1] = xs[j]
+				j -= 1
+			}
+			xs[j + 1] = key
+			i += 1
+		}
+		return
+	}
+	// Build max-heap.
+	var start = n / 2 - 1
+	for start >= 0 {
+		SiftDown(xs, start, n)
+		start -= 1
+	}
+	// Extract maximum repeatedly.
+	var end = n - 1
+	for end > 0 {
+		let tmp = xs[0]
+		xs[0] = xs[end]
+		xs[end] = tmp
+		SiftDown(xs, 0, end)
+		end -= 1
+	}
+}
+
+@NoGC
+fun SiftDown(xs: List[I64], root: I64, len: I64) {
+	var r = root
+	for {
+		let left = r * 2 + 1
+		if left >= len {
+			return
+		}
+		var swap = r
+		if xs[swap] < xs[left] {
+			swap = left
+		}
+		let right = left + 1
+		if right < len && xs[swap] < xs[right] {
+			swap = right
+		}
+		if swap == r {
+			return
+		}
+		let tmp = xs[r]
+		xs[r] = xs[swap]
+		xs[swap] = tmp
+		r = swap
+	}
+}

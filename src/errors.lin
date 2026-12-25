@@ -38,7 +38,9 @@ def PhysicsError {
 
 	/// Formats the error as `"physics2d: <Kind>: <message>"`.
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return "physics2d: " + self.kind.ToString() }
+		if self.message.Len() == 0 {
+			return "physics2d: " + self.kind.ToString()
+		}
 		"physics2d: " + self.kind.ToString() + ": " + self.message
 	}
 }

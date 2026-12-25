@@ -22,9 +22,28 @@ const BAUMGARTE_RATE: F64 = 48.0
 /// entries once before iterating. `restitutions`/`frictions`/`invMasses` are
 /// indexed by body; static bodies use `invMass == 0`.
 @NoGC
-pub fun SolveContacts(poses: List[vecmath.Vec2], vels: List[vecmath.Vec2], invMasses: List[F64], restitutions: List[F64], frictions: List[F64], contactA: List[I64], contactB: List[I64], contactNx: List[F64], contactNy: List[F64], contactPen: List[F64], normalImpulses: List[F64], tangentImpulses: List[F64], velocityBias: List[F64], contactMu: List[F64], iterations: I64, dt: F64) -> Unit {
+pub fun SolveContacts(
+	poses: List[vecmath.Vec2],
+	vels: List[vecmath.Vec2],
+	invMasses: List[F64],
+	restitutions: List[F64],
+	frictions: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	contactPen: List[F64],
+	normalImpulses: List[F64],
+	tangentImpulses: List[F64],
+	velocityBias: List[F64],
+	contactMu: List[F64],
+	iterations: I64,
+	dt: F64
+) -> Unit {
 	let count = contactA.Len()
-	if count <= 0 || iterations <= 0 { return }
+	if count <= 0 || iterations <= 0 {
+		return
+	}
 
 	// Phase 0: reset accumulators, sanitize normals once, precompute restitution bias and mu.
 	var ci = 0

@@ -1,6 +1,6 @@
 [package]
 name = "physics2d"
-version = "0.1.2"
+version = "0.1.3"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin deterministic 2D physics: fixed-step stepping, O(N) spatial hash broadphase, convex narrowphase, and a no-GC sequential impulse solver."

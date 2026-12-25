@@ -1,0 +1,786 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import vecmath
+
+struct QLcg {
+	state: U64
+}
+
+def QLcg {
+	pub fun New(seed: U64) -> QLcg {
+		QLcg{ state: seed }
+	}
+
+	pub fun Next(var self) -> U64 {
+		self.state = self.state * 6364136223846793005u64 + 1442695040888963407u64
+		self.state
+	}
+
+	pub fun NextUnit(var self) -> F64 {
+		(self.Next() >> 11u64) as F64 / 9007199254740992.0
+	}
+
+	pub fun NextRange(var self, lo: F64, hi: F64) -> F64 {
+		lo + (hi - lo) * self.NextUnit()
+	}
+}
+
+fun QNaN() -> F64 {
+	0.0 / 0.0
+}
+
+fun QInf() -> F64 {
+	1.0 / 0.0
+}
+
+fun QRegularVerts(n: I64, radius: F64) -> List[vecmath.Vec2] {
+	let out: List[vecmath.Vec2] = []
+	var i = 0
+	for i < n {
+		let a = i as F64 * (2.0 * math.PI / n as F64)
+		out.Push(vecmath.Vec2.New(math.Cos(a) * radius, math.Sin(a) * radius))
+		i += 1
+	}
+	out
+}
+
+fun QMustWorld(t: ^testing.Test, opts: PhysicsOptions) -> ^World2d {
+	match World2d.New(opts) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("World2d.New failed: " + e.ToString())
+			panic "World2d.New failed"
+		}
+	}
+}
+
+fun QMustAdd(t: ^testing.Test, w: ^World2d, body: Body) {
+	match w.AddBody(body) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddBody failed: " + e.ToString())
+	}
+}
+
+fun QMustSet(t: ^testing.Test, w: ^World2d, body: Body) {
+	match w.SetBody(body) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetBody failed: " + e.ToString())
+	}
+}
+
+fun QMustStep(t: ^testing.Test, w: ^World2d, dtMs: F64) {
+	match w.Step(dtMs) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Step failed: " + e.ToString())
+	}
+}
+
+fun QBodyOf(t: ^testing.Test, w: ^World2d, entity: I64) -> Body {
+	match w.Body(entity) {
+		.Some(b) => b
+		.None => {
+			t.Fail("Body missing: " + entity.ToString())
+			panic "Body missing"
+		}
+	}
+}
+
+fun QAssertNear(t: ^testing.Test, actual: F64, expected: F64, eps: F64, label: String) {
+	t.Assert(
+		math.IsFinite(actual) && math.Abs(actual - expected) <= eps,
+		label + " expected=" + expected.ToString() + " actual=" + actual.ToString()
+	)
+}
+
+fun QAssertHit(
+	t: ^testing.Test,
+	res: ?Raycast2dHit,
+	expectedEntity: I64,
+	expectedDist: F64,
+	nx: F64,
+	ny: F64,
+	label: String
+) {
+	match res {
+		.Some(h) => {
+			t.Equal(h.entity, expectedEntity, label + " entity")
+			QAssertNear(t, h.distance, expectedDist, 1e-9, label + " distance")
+			QAssertNear(t, h.normal.Len(), 1.0, 1e-9, label + " normal unit")
+			QAssertNear(t, h.normal.x, nx, 1e-9, label + " normal.x")
+			QAssertNear(t, h.normal.y, ny, 1e-9, label + " normal.y")
+		}
+		.None => t.Fail(label + " expected hit, got None")
+	}
+}
+
+fun BruteRaycast(bodies: List[Body], origin: vecmath.Vec2, dir: vecmath.Vec2, maxDist: F64) -> ?Raycast2dHit {
+	if !math.IsFinite(origin.x) || !math.IsFinite(origin.y) || !math.IsFinite(maxDist) || maxDist < 0.0 {
+		return .None
+	}
+	let u = match NormalizeRayDir(dir) {
+		.Some(v) => v
+		.None => return .None
+	}
+	var found = false
+	var bestDist = maxDist
+	var bestEntity: I64 = 0
+	var bestPoint = vecmath.Vec2.Zero()
+	var bestNormal = vecmath.Vec2.Zero()
+	var i = 0
+	for i < bodies.Len() {
+		let b = bodies[i]
+		let h = RaycastShape(origin, u, bestDist, b.pos, b.shape)
+		if h.hit {
+			if !found || h.distance < bestDist || (h.distance == bestDist && b.entity < bestEntity) {
+				found = true
+				bestDist = h.distance
+				bestEntity = b.entity
+				bestPoint = h.point
+				bestNormal = h.normal
+			}
+		}
+		i += 1
+	}
+	if !found {
+		return .None
+	}
+	.Some(Raycast2dHit{
+		entity: bestEntity
+		point: bestPoint
+		normal: bestNormal
+		distance: bestDist
+	})
+}
+
+fun BruteQueryAabb(bodies: List[Body], region: vecmath.Aabb2) -> List[I64] {
+	let out: List[I64] = []
+	if !IsFiniteAabb(region) {
+		return out
+	}
+	var i = 0
+	for i < bodies.Len() {
+		let b = bodies[i]
+		if ShapeAabb(b.pos, b.shape).Intersects(region) {
+			out.Push(b.entity)
+		}
+		i += 1
+	}
+	SortI64Ascending(out)
+	out
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentReadOnlyQueries(t: ^testing.Test) {
+	let w = QMustWorld(t, PhysicsOptions{ cellSize: 4.0 })
+	var i = 0
+	for i < 80 {
+		let x = (i % 10) as F64 * 3.0 - 13.5
+		let y = (i / 10) as F64 * 3.0 - 10.5
+		let shape: Shape = if i % 2 == 0 {
+			.Circle{ radius: 0.7 }
+		} else {
+			.Aabb{ halfX: 0.6; halfY: 0.6 }
+		}
+		QMustAdd(t, w, Body{
+			entity: (i + 1) as I64
+			pos: vecmath.Vec2.New(x, y)
+			vel: vecmath.Vec2.Zero()
+			shape: shape
+			mass: 1.0
+		})
+		i += 1
+	}
+	QMustStep(t, w, 16.6667)
+
+	let tasks: List[Task[I64]] = []
+	var tid = 0
+	for tid < 4 {
+		let seed = 1000u64 + tid as U64 * 7919u64
+		tasks.Push(spawn {
+			var rng = QLcg.New(seed)
+			var ok: I64 = 0
+			var k = 0
+			for k < 250 {
+				let ox = rng.NextRange(-20.0, 20.0)
+				let oy = rng.NextRange(-20.0, 20.0)
+				let dx = rng.NextRange(-1.0, 1.0)
+				let dy = rng.NextRange(-1.0, 1.0)
+				let hit = w.Raycast(vecmath.Vec2.New(ox, oy), vecmath.Vec2.New(dx, dy), 25.0)
+				match hit {
+					.Some(h) => {
+						if h.entity >= 1 && h.entity <= 80 && math.IsFinite(h.distance) &&
+								h.distance >= 0.0 && h.distance <= 25.0 {
+							ok += 1
+						}
+					}
+					.None => {
+						ok += 1
+					}
+				}
+				let rx = rng.NextRange(-15.0, 15.0)
+				let ry = rng.NextRange(-15.0, 15.0)
+				let q = w.QueryAabb(vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.New(rx, ry), vecmath.Vec2.New(3.5, 3.5)))
+				var sorted = true
+				var qi = 1
+				for qi < q.Len() {
+					if q[qi] <= q[qi - 1] {
+						sorted = false
+					}
+					qi += 1
+				}
+				if sorted {
+					ok += 1
+				}
+				k += 1
+			}
+			ok
+		})
+		tid += 1
+	}
+	var total: I64 = 0
+	for task in tasks {
+		total += task.Join()
+	}
+	t.Equal(total, 2000, "all concurrent read-only queries valid and sorted")
+}
+
+@Test
+fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
+	let w = QMustWorld(t, PhysicsOptions{ cellSize: 4.0 })
+	// Empty world queries.
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), 10.0).IsNone(), "empty raycast")
+	t.Equal(w.QueryAabb(vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.Zero(), vecmath.Vec2.One())).Len(), 0)
+
+	QMustAdd(t, w, Body{
+		entity: 10
+		pos: vecmath.Vec2.New(5.0, 0.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 1.0 }
+		mass: 1.0
+	})
+	QMustAdd(t, w, Body{
+		entity: 20
+		pos: vecmath.Vec2.New(0.0, 6.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 2.0; halfY: 1.0 }
+		mass: 1.0
+	})
+	QMustAdd(t, w, Body{
+		entity: 30
+		pos: vecmath.Vec2.New(-6.0, 0.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Polygon{ verts: QRegularVerts(6, 1.0) }
+		mass: 1.0
+	})
+
+	// Circle: non-unit dir normalized, tangent, maxDist boundary, origin inside.
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.New(10.0, 0.0), 10.0),
+		10,
+		4.0,
+		-1.0,
+		0.0,
+		"circle front hit"
+	)
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), 3.99).IsNone(), "circle before maxDist")
+	QAssertHit(t, w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), 4.0), 10, 4.0, -1.0, 0.0, "circle exact maxDist")
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.New(5.0, 0.0), vecmath.Vec2.New(0.0, 2.0), 5.0),
+		10,
+		0.0,
+		0.0,
+		-1.0,
+		"circle origin inside"
+	)
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.New(5.0, 0.0), vecmath.Vec2.UnitX(), 0.0),
+		10,
+		0.0,
+		-1.0,
+		0.0,
+		"circle maxDist=0 inside"
+	)
+	t.Assert(w.Raycast(vecmath.Vec2.New(2.0, 0.0), vecmath.Vec2.New(-1.0, 0.0), 2.0).IsNone(), "circle behind ray")
+
+	// AABB: face hits, parallel miss, origin inside.
+	QAssertHit(t, w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitY(), 20.0), 20, 5.0, 0.0, -1.0, "aabb bottom hit")
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.New(0.0, 10.0), vecmath.Vec2.New(0.0, -1.0), 20.0),
+		20,
+		3.0,
+		0.0,
+		1.0,
+		"aabb top hit"
+	)
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.New(0.0, 6.0), vecmath.Vec2.UnitX(), 10.0),
+		20,
+		0.0,
+		-1.0,
+		0.0,
+		"aabb origin inside"
+	)
+	t.Assert(w.Raycast(vecmath.Vec2.New(3.0, 0.0), vecmath.Vec2.UnitY(), 20.0).IsNone(), "aabb parallel miss")
+
+	// Polygon (hexagon centered at (-6, 0) with radius 1): ray at y=0.2 hits flat upper-right edge 0->1.
+	let hexT = 6.0 - (1.0 - 0.2 / math.Sqrt(3.0))
+	let hexHit = w.Raycast(vecmath.Vec2.New(0.0, 0.2), vecmath.Vec2.New(-1.0, 0.0), 20.0)
+	QAssertHit(t, hexHit, 30, hexT, math.Cos(math.PI / 6.0), math.Sin(math.PI / 6.0), "hex hit")
+	// Check origin inside polygon returns distance 0 and fallback normal -unitDir.
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.New(-6.0, 0.0), vecmath.Vec2.UnitY(), 10.0),
+		30,
+		0.0,
+		0.0,
+		-1.0,
+		"hex origin inside"
+	)
+
+	// Tie-breaking: two overlapping bodies at origin -> smaller entity id wins.
+	let tw = QMustWorld(t, PhysicsOptions{})
+	QMustAdd(t, tw, Body{
+		entity: 99
+		pos: vecmath.Vec2.Zero()
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 1.0 }
+		mass: 1.0
+	})
+	QMustAdd(t, tw, Body{
+		entity: 7
+		pos: vecmath.Vec2.Zero()
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 1.0 }
+		mass: 1.0
+	})
+	QAssertHit(
+		t,
+		tw.Raycast(vecmath.Vec2.New(-3.0, 0.0), vecmath.Vec2.UnitX(), 10.0),
+		7,
+		2.0,
+		-1.0,
+		0.0,
+		"tie break smaller entity"
+	)
+
+	// Layer 2 adversarial inputs.
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.Zero(), 10.0).IsNone(), "zero dir")
+	t.Assert(w.Raycast(vecmath.Vec2.New(QNaN(), 0.0), vecmath.Vec2.UnitX(), 10.0).IsNone(), "NaN origin")
+	t.Assert(w.Raycast(vecmath.Vec2.New(QInf(), 0.0), vecmath.Vec2.UnitX(), 10.0).IsNone(), "Inf origin")
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.New(QNaN(), 1.0), 10.0).IsNone(), "NaN dir")
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.New(QInf(), 0.0), 10.0).IsNone(), "Inf dir")
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), QNaN()).IsNone(), "NaN maxDist")
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), QInf()).IsNone(), "Inf maxDist")
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), -0.01).IsNone(), "negative maxDist")
+	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), 0.0).IsNone(), "maxDist=0 outside")
+	// Huge maxDist must fall back cleanly without cell coordinate overflow.
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), 1e100),
+		10,
+		4.0,
+		-1.0,
+		0.0,
+		"huge maxDist hits circle"
+	)
+	QAssertHit(
+		t,
+		w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.New(1e200, 0.0), 10.0),
+		10,
+		4.0,
+		-1.0,
+		0.0,
+		"huge dir normalized"
+	)
+	t.Assert(w.Raycast(vecmath.Vec2.New(1e100, 0.0), vecmath.Vec2.UnitX(), 10.0).IsNone(), "huge origin misses cleanly")
+
+	// Non-finite and inverted QueryAabb regions.
+	t.Equal(w.QueryAabb(vecmath.Aabb2{ min: vecmath.Vec2.New(QNaN(), 0.0); max: vecmath.Vec2.One() }).Len(), 0)
+	t.Equal(w.QueryAabb(vecmath.Aabb2{ min: vecmath.Vec2.New(-QInf(), 0.0); max: vecmath.Vec2.One() }).Len(), 0)
+	t.Equal(w.QueryAabb(vecmath.Aabb2{ min: vecmath.Vec2.New(5.0, 5.0); max: vecmath.Vec2.New(0.0, 0.0) }).Len(), 0)
+	// Huge region spanning far more than MAX_QUERY_CELLS falls back and returns all 3 entities sorted.
+	let huge = w.QueryAabb(vecmath.Aabb2{
+		min: vecmath.Vec2.New(-1e100, -1e100)
+		max: vecmath.Vec2.New(1e100, 1e100)
+	})
+	t.Equal(huge.Len(), 3)
+	t.Equal(huge[0], 10)
+	t.Equal(huge[1], 20)
+	t.Equal(huge[2], 30)
+}
+
+@Test
+fun TestDifferentialRaycastAndQueryAabb200Bodies(t: ^testing.Test) {
+	var rng = QLcg.New(20261225u64)
+	let bodies: List[Body] = []
+	var i = 0
+	for i < 200 {
+		let x = rng.NextRange(-25.0, 25.0)
+		let y = rng.NextRange(-25.0, 25.0)
+		var shape: Shape = .Circle{ radius: 0.5 }
+		if i == 198 {
+			shape = .Aabb{ halfX: 120.0; halfY: 1.5 }
+		} else if i == 199 {
+			shape = .Aabb{ halfX: 1.5; halfY: 120.0 }
+		} else if i % 3 == 0 {
+			shape = .Circle{ radius: rng.NextRange(0.4, 1.5) }
+		} else if i % 3 == 1 {
+			shape = .Aabb{ halfX: rng.NextRange(0.4, 1.4); halfY: rng.NextRange(0.4, 1.4) }
+		} else {
+			shape = .Polygon{ verts: QRegularVerts(3 + i % 4, rng.NextRange(0.5, 1.3)) }
+		}
+		// Non-sequential entity ids including negative ids to verify ascending sort.
+		let ent = if i % 2 == 0 {
+			(i * 3 + 10) as I64
+		} else {
+			-((i * 5 + 1) as I64)
+		}
+		bodies.Push(Body{
+			entity: ent
+			pos: vecmath.Vec2.New(x, y)
+			vel: vecmath.Vec2.Zero()
+			shape: shape
+			mass: if i >= 198 { 0.0 } else { 1.0 }
+			isStatic: i >= 198
+		})
+		i += 1
+	}
+
+	let cellSizes: List[F64] = [1.0, 4.0, 100.0]
+	var ci = 0
+	for ci < cellSizes.Len() {
+		let cs = cellSizes[ci]
+		let w = QMustWorld(t, PhysicsOptions{ cellSize: cs })
+		var bi = 0
+		for bi < bodies.Len() {
+			QMustAdd(t, w, bodies[bi])
+			bi += 1
+		}
+		// 300 differential raycasts (mix of short, long, axis-aligned, inside, extreme).
+		var r = 0
+		var rayBad = 0
+		for r < 300 {
+			let origin = vecmath.Vec2.New(rng.NextRange(-30.0, 30.0), rng.NextRange(-30.0, 30.0))
+			var dir = vecmath.Vec2.New(rng.NextRange(-1.0, 1.0), rng.NextRange(-1.0, 1.0))
+			if r % 15 == 0 {
+				dir = vecmath.Vec2.UnitX()
+			} else if r % 15 == 1 {
+				dir = vecmath.Vec2.UnitY()
+			} else if r % 15 == 2 {
+				dir = vecmath.Vec2.New(1.0, 1.0)
+			}
+			let maxDist = if r % 20 == 0 {
+				1e50
+			} else if r % 20 == 1 {
+				0.0
+			} else {
+				rng.NextRange(0.5, 60.0)
+			}
+			let got = w.Raycast(origin, dir, maxDist)
+			let exp = BruteRaycast(bodies, origin, dir, maxDist)
+			match got {
+				.Some(g) => match exp {
+					.Some(e) => {
+						if g.entity != e.entity || math.Abs(g.distance - e.distance) > 1e-9 ||
+								math.Abs(g.normal.Len() - 1.0) > 1e-9 {
+							rayBad += 1
+						}
+					}
+					.None => {
+						rayBad += 1
+					}
+				}
+				.None => match exp {
+					.Some(_) => {
+						rayBad += 1
+					}
+					.None => {}
+				}
+			}
+			r += 1
+		}
+		t.Equal(rayBad, 0, "differential raycast matches brute force at cellSize=" + cs.ToString())
+
+		// 200 differential QueryAabb calls.
+		var q = 0
+		var qBad = 0
+		for q < 200 {
+			let cx = rng.NextRange(-30.0, 30.0)
+			let cy = rng.NextRange(-30.0, 30.0)
+			let hx = if q % 25 == 0 {
+				500.0
+			} else {
+				rng.NextRange(0.0, 12.0)
+			}
+			let hy = if q % 25 == 0 {
+				500.0
+			} else {
+				rng.NextRange(0.0, 12.0)
+			}
+			let region = vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.New(cx, cy), vecmath.Vec2.New(hx, hy))
+			let got = w.QueryAabb(region)
+			let exp = BruteQueryAabb(bodies, region)
+			if got.Len() != exp.Len() {
+				qBad += 1
+			} else {
+				var k = 0
+				for k < got.Len() {
+					if got[k] != exp[k] {
+						qBad += 1
+					}
+					k += 1
+				}
+			}
+			q += 1
+		}
+		t.Equal(qBad, 0, "differential QueryAabb matches brute force at cellSize=" + cs.ToString())
+		ci += 1
+	}
+}
+
+@Test
+fun TestSleepingWakeupRemoveAndValidation(t: ^testing.Test) {
+	// Invalid sleep option validation.
+	match World2d.New(PhysicsOptions{ sleepSpeedThreshold: -0.1 }) {
+		.Ok(_) => t.Fail("negative sleepSpeedThreshold must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "sleepSpeedThreshold neg kind")
+	}
+	match World2d.New(PhysicsOptions{ sleepSpeedThreshold: QNaN() }) {
+		.Ok(_) => t.Fail("NaN sleepSpeedThreshold must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "sleepSpeedThreshold NaN kind")
+	}
+	match World2d.New(PhysicsOptions{ sleepTimeThresholdMs: -1.0 }) {
+		.Ok(_) => t.Fail("negative sleepTimeThresholdMs must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "sleepTimeThresholdMs neg kind")
+	}
+	match World2d.New(PhysicsOptions{ sleepTimeThresholdMs: QInf() }) {
+		.Ok(_) => t.Fail("Inf sleepTimeThresholdMs must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig, "sleepTimeThresholdMs Inf kind")
+	}
+
+	// Body goes to sleep exactly when timer reaches sleepTimeThresholdMs.
+	let w = QMustWorld(t, PhysicsOptions{
+		gravity: vecmath.Vec2.Zero()
+		fixedDtMs: 100.0
+		allowSleeping: true
+		sleepSpeedThreshold: 0.05
+		sleepTimeThresholdMs: 300.0
+	})
+	QMustAdd(t, w, Body{
+		entity: 1
+		pos: vecmath.Vec2.Zero()
+		vel: vecmath.Vec2.New(0.02, 0.0)
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+	})
+	QMustStep(t, w, 100.0)
+	t.Assert(!QBodyOf(t, w, 1).sleeping, "awake after 100ms")
+	QMustStep(t, w, 100.0)
+	t.Assert(!QBodyOf(t, w, 1).sleeping, "awake after 200ms")
+	QMustStep(t, w, 100.0)
+	let slept = QBodyOf(t, w, 1)
+	t.Assert(slept.sleeping, "sleeping after 300ms")
+	QAssertNear(t, slept.vel.x, 0.0, 0.0, "sleeping zeroes vx")
+	QAssertNear(t, slept.vel.y, 0.0, 0.0, "sleeping zeroes vy")
+
+	// Waking via collision with an active projectile.
+	QMustAdd(t, w, Body{
+		entity: 2
+		pos: vecmath.Vec2.New(-2.0, 0.0)
+		vel: vecmath.Vec2.New(10.0, 0.0)
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+	})
+	QMustStep(t, w, 100.0)
+	QMustStep(t, w, 100.0)
+	let woken = QBodyOf(t, w, 1)
+	t.Assert(!woken.sleeping, "collision wakes sleeping body")
+	t.Assert(woken.vel.x > 0.0, "woken body receives impulse")
+
+	// Swap-remove preserves per-body sleeping flags.
+	let sw = QMustWorld(t, PhysicsOptions{ gravity: vecmath.Vec2.Zero(); fixedDtMs: 16.6667 })
+	QMustAdd(t, sw, Body{
+		entity: 1
+		pos: vecmath.Vec2.New(0.0, 0.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+		sleeping: true
+	})
+	QMustAdd(t, sw, Body{
+		entity: 2
+		pos: vecmath.Vec2.New(5.0, 0.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+		sleeping: false
+	})
+	QMustAdd(t, sw, Body{
+		entity: 3
+		pos: vecmath.Vec2.New(10.0, 0.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+		sleeping: true
+	})
+	t.Assert(sw.RemoveBody(1), "remove sleeping entity 1")
+	t.Assert(QBodyOf(t, sw, 3).sleeping, "moved entity 3 retains sleeping=true")
+	t.Assert(!QBodyOf(t, sw, 2).sleeping, "entity 2 retains sleeping=false")
+	// Verify QueryAabb sees updated dense index after swap-remove.
+	let q3 = sw.QueryAabb(vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.New(10.0, 0.0), vecmath.Vec2.One()))
+	t.Equal(q3.Len(), 1)
+	t.Equal(q3[0], 3)
+
+	// RemoveBody wakes sleeping body resting above the removed floor.
+	let rw = QMustWorld(t, PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		cellSize: 2.0
+		allowSleeping: true
+		sleepSpeedThreshold: 0.05
+		sleepTimeThresholdMs: 200.0
+	})
+	QMustAdd(t, rw, Body{
+		entity: 100
+		pos: vecmath.Vec2.New(0.0, -1.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 10.0; halfY: 1.0 }
+		mass: 0.0
+		isStatic: true
+	})
+	QMustAdd(t, rw, Body{
+		entity: 101
+		pos: vecmath.Vec2.New(0.0, 0.5)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 0.5; halfY: 0.5 }
+		mass: 1.0
+		restitution: 0.0
+		friction: 0.5
+		sleeping: true
+	})
+	t.Assert(QBodyOf(t, rw, 101).sleeping, "box starts sleeping on floor")
+	t.Assert(rw.RemoveBody(100), "remove supporting floor")
+	t.Assert(!QBodyOf(t, rw, 101).sleeping, "removing floor wakes resting box")
+	let yBefore = QBodyOf(t, rw, 101).pos.y
+	QMustStep(t, rw, 16.6667)
+	QMustStep(t, rw, 16.6667)
+	t.Assert(QBodyOf(t, rw, 101).pos.y < yBefore, "woken box falls under gravity")
+
+	// SetBody explicitly wakes and moves body (immediately visible to QueryAabb/Raycast).
+	var moved = QBodyOf(t, rw, 101)
+	moved.pos = vecmath.Vec2.New(20.0, 20.0)
+	moved.sleeping = true
+	QMustSet(t, rw, moved)
+	let qMoved = rw.QueryAabb(vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.New(20.0, 20.0), vecmath.Vec2.One()))
+	t.Equal(qMoved.Len(), 1)
+	t.Equal(qMoved[0], 101)
+	t.Assert(QBodyOf(t, rw, 101).sleeping, "SetBody sets sleeping=true")
+
+	// allowSleeping: false keeps low-speed bodies awake forever.
+	let nw = QMustWorld(t, PhysicsOptions{ gravity: vecmath.Vec2.Zero(); fixedDtMs: 100.0; allowSleeping: false })
+	QMustAdd(t, nw, Body{
+		entity: 1
+		pos: vecmath.Vec2.Zero()
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+	})
+	var k = 0
+	for k < 10 {
+		QMustStep(t, nw, 100.0)
+		k += 1
+	}
+	t.Assert(!QBodyOf(t, nw, 1).sleeping, "allowSleeping=false never sleeps")
+}
+
+@Test
+fun TestPile1000BodiesSleepAndDeterminism(t: ^testing.Test) {
+	let opts = PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		maxSubSteps: 4
+		solverIterations: 6
+		cellSize: 2.0
+		allowSleeping: true
+		sleepSpeedThreshold: 0.08
+		sleepTimeThresholdMs: 300.0
+	}
+	let w1 = QMustWorld(t, opts)
+	let w2 = QMustWorld(t, opts)
+	let floor = Body{
+		entity: 100000
+		pos: vecmath.Vec2.New(0.0, -1.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 600.0; halfY: 1.0 }
+		mass: 0.0
+		restitution: 0.0
+		friction: 0.6
+		isStatic: true
+	}
+	QMustAdd(t, w1, floor)
+	QMustAdd(t, w2, floor)
+	var k = 0
+	for k < 1000 {
+		let x = -549.45 + k as F64 * 1.1
+		let body = Body{
+			entity: k as I64
+			pos: vecmath.Vec2.New(x, 0.7)
+			vel: vecmath.Vec2.Zero()
+			shape: .Aabb{ halfX: 0.48; halfY: 0.48 }
+			mass: 1.0
+			restitution: 0.0
+			friction: 0.6
+		}
+		QMustAdd(t, w1, body)
+		QMustAdd(t, w2, body)
+		k += 1
+	}
+	var step = 0
+	for step < 120 {
+		QMustStep(t, w1, 16.6667)
+		QMustStep(t, w2, 16.6667)
+		step += 1
+	}
+	var sleepingCount: I64 = 0
+	var i = 0
+	for i < 1000 {
+		let a = QBodyOf(t, w1, i as I64)
+		let b = QBodyOf(t, w2, i as I64)
+		t.Assert(
+			a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.vel.x == b.vel.x &&
+				a.vel.y == b.vel.y && a.sleeping == b.sleeping,
+			"deterministic sleep state"
+		)
+		if a.sleeping {
+			sleepingCount += 1
+		}
+		i += 1
+	}
+	t.Assert(sleepingCount >= 900, "majority of settled 1000-body pile sleeps, got " + sleepingCount.ToString())
+	t.Equal(w1.ContactCount(), 0, "all-sleeping step skips contact generation")
+
+	// Dropping a dynamic striker wakes the impacted sleeping body.
+	let target = QBodyOf(t, w1, 500)
+	QMustAdd(t, w1, Body{
+		entity: 200000
+		pos: vecmath.Vec2.New(target.pos.x, target.pos.y + 1.5)
+		vel: vecmath.Vec2.New(0.0, -5.0)
+		shape: .Circle{ radius: 0.45 }
+		mass: 1.0
+		restitution: 0.3
+	})
+	var ws = 0
+	for ws < 15 {
+		QMustStep(t, w1, 16.6667)
+		ws += 1
+	}
+	t.Assert(!QBodyOf(t, w1, 500).sleeping, "impact wakes sleeping pile body")
+}

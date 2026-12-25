@@ -122,7 +122,12 @@ fun RunPlatformer() -> Result[String, physics2d.PhysicsError] {
 	}
 
 	// Direct narrowphase check: overlapping circle and AABB.
-	let hit = physics2d.Collide(vecmath.Vec2.New(0.0, 0.4), .Circle{ radius: 0.5 }, vecmath.Vec2.New(0.0, -1.0), .Aabb{ halfX: 2.0; halfY: 1.0 })
+	let hit = physics2d.Collide(
+		vecmath.Vec2.New(0.0, 0.4),
+		.Circle{ radius: 0.5 },
+		vecmath.Vec2.New(0.0, -1.0),
+		.Aabb{ halfX: 2.0; halfY: 1.0 }
+	)
 	if !hit.hit {
 		return .Err(physics2d.PhysicsError.New(.InvalidConfig, "expected narrowphase overlap"))
 	}

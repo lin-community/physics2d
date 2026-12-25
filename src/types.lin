@@ -40,6 +40,12 @@ pub struct PhysicsOptions {
 	pub linearDamping: F64 = 0.0
 	/// Resource limits for the world.
 	pub limits: PhysicsLimits = PhysicsLimits{}
+	/// Enables per-body sleeping for settled dynamic bodies.
+	pub allowSleeping: Bool = true
+	/// Linear speed threshold (world units / s) below which a body accumulates sleep time.
+	pub sleepSpeedThreshold: F64 = 0.05
+	/// Duration in milliseconds a dynamic body must stay below `sleepSpeedThreshold` before sleeping.
+	pub sleepTimeThresholdMs: F64 = 500.0
 }
 
 def PhysicsOptions {
@@ -84,6 +90,8 @@ pub struct Body {
 	pub friction: F64 = 0.3
 	/// Static bodies have infinite mass and never move (`mass >= 0` allowed).
 	pub isStatic: Bool = false
+	/// When `true`, dynamic integration skips this body until woken by collision or `SetBody`.
+	pub sleeping: Bool = false
 }
 
 /// Contact produced by a narrowphase collision test or solver step.
@@ -111,4 +119,16 @@ pub struct Collision {
 pub struct BroadphasePair {
 	pub a: I64
 	pub b: I64
+}
+
+/// Hit record returned by `World2d.Raycast`.
+pub struct Raycast2dHit {
+	/// Entity id of the hit body.
+	pub entity: I64
+	/// World-space hit point.
+	pub point: vecmath.Vec2
+	/// Unit surface outward normal pointing against the ray (deterministic fallback if origin starts inside).
+	pub normal: vecmath.Vec2
+	/// Parametric distance along the normalized ray direction (`t ∈ [0, maxDist]`).
+	pub distance: F64
 }

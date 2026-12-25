@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.21.3)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,11 +13,14 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src`
+## Module `physics2d`
 Spatial Hash broadphase: uniform grid with reusable cell buckets and an
 - `pub struct SpatialHash { /* private fields */ }` — Reusable spatial hash grid. Create with `SpatialHash.New(cellSize)`.
 - `pub fun SpatialHash.New(cellSize: F64) -> ^SpatialHash` — Creates a spatial hash; non-finite or non-positive `cellSize` falls back to `64.0`.
 - `pub fun SpatialHash.Clear(var self)` — Clears reusable buffers and resets the cell table.
+- `pub fun SpatialHash.PushBody(var self, aabb: vecmath.Aabb2)` — Appends a single body AABB incrementally so queries stay valid before `FindPairsPacked`.
+- `pub fun SpatialHash.UpdateBody(var self, idx: I64, aabb: vecmath.Aabb2)` — Incrementally updates a body's AABB and cell membership if its cell range changed.
+- `pub fun SpatialHash.SwapRemoveBody(var self, idx: I64)` — Swap-removes dense body index `idx` while keeping remaining indices synchronized.
 - `pub fun SpatialHash.FindPairs(var self, bodies: List[Body]) -> List[BroadphasePair]` — Convenience wrapper that computes pairs directly from a `List[Body]`.
 - `pub fun SpatialHash.FindPairsPacked(var self, poses: List[vecmath.Vec2], shapes: List[Shape]) -> List[BroadphasePair]` — Recomputes broadphase candidate pairs for packed body state and returns the reused pair list.
 - `pub fun SpatialHash.Pairs(self) -> List[BroadphasePair]` — Returns the pair list produced by the last `FindPairsPacked`/`FindPairs` call.
@@ -32,15 +35,19 @@ Spatial Hash broadphase: uniform grid with reusable cell buckets and an
 - `pub fun ShapeAabb(pos: vecmath.Vec2, shape: Shape) -> vecmath.Aabb2` — Returns the world-space axis-aligned bounding box of `shape` translated by `pos`.
 - `pub fun Collide(pa: vecmath.Vec2, sa: Shape, pb: vecmath.Vec2, sb: Shape) -> Collision` — Collision query between two world-space shapes; normal points from A to B.
 - `pub fun SolveContacts(poses: List[vecmath.Vec2], vels: List[vecmath.Vec2], invMasses: List[F64], restitutions: List[F64], frictions: List[F64], contactA: List[I64], contactB: List[I64], contactNx: List[F64], contactNy: List[F64], contactPen: List[F64], normalImpulses: List[F64], tangentImpulses: List[F64], velocityBias: List[F64], contactMu: List[F64], iterations: I64, dt: F64) -> Unit` — Solves `count` contacts stored in parallel arrays against dense body state.
+- `pub fun SpatialHash.QueryAabbPacked(var self, region: vecmath.Aabb2) -> List[I64]` — Queries dense body indices whose AABB overlaps `region` using the reusable stamp buffer.
+- `pub fun World2d.Raycast(self, origin: vecmath.Vec2, dir: vecmath.Vec2, maxDist: F64) -> Option[Raycast2dHit]` — Casts a ray starting at `origin` in direction `dir` (normalized internally) up to `maxDist`.
+- `pub fun World2d.QueryAabb(self, region: vecmath.Aabb2) -> List[I64]` — Returns all entity ids whose world-space AABB overlaps `region` (in deterministic ascending entity order).
 - `pub struct PhysicsLimits { pub maxBodies: I64 pub maxPolygonVerts: I64 }` — Hard resource limits enforced before inserting bodies or validating polygons.
 - `pub fun PhysicsLimits.Default() -> PhysicsLimits` — Returns the default limits (`maxBodies = 100000`, `maxPolygonVerts = 64`).
-- `pub struct PhysicsOptions { pub gravity: vecmath.Vec2 pub fixedDtMs: F64 pub maxSubSteps: I64 pub solverIterations: I64 pub cellSize: F64 pub linearDamping: F64 pub limits: PhysicsLimits }` — Deterministic simulation configuration injected into `World2d.New`.
+- `pub struct PhysicsOptions { pub gravity: vecmath.Vec2 pub fixedDtMs: F64 pub maxSubSteps: I64 pub solverIterations: I64 pub cellSize: F64 pub linearDamping: F64 pub limits: PhysicsLimits pub allowSleeping: Bool pub sleepSpeedThreshold: F64 pub sleepTimeThresholdMs: F64 }` — Deterministic simulation configuration injected into `World2d.New`.
 - `pub fun PhysicsOptions.Default() -> PhysicsOptions` — Returns the default options (`gravity = (0, 0)`, `fixedDtMs = 16.6667`, etc.).
 - `pub enum Shape { Circle(F64) Aabb(F64, F64) Polygon(List[vecmath.Vec2]) }` — Convex collision shape in body-local coordinates.
-- `pub struct Body { pub entity: I64 pub pos: vecmath.Vec2 pub vel: vecmath.Vec2 pub shape: Shape pub mass: F64 pub restitution: F64 pub friction: F64 pub isStatic: Bool }` — Rigid body state accepted by `AddBody`/`SetBody` and returned by `Body`.
+- `pub struct Body { pub entity: I64 pub pos: vecmath.Vec2 pub vel: vecmath.Vec2 pub shape: Shape pub mass: F64 pub restitution: F64 pub friction: F64 pub isStatic: Bool pub sleeping: Bool }` — Rigid body state accepted by `AddBody`/`SetBody` and returned by `Body`.
 - `pub struct Contact { pub a: I64 pub b: I64 pub normal: vecmath.Vec2 pub penetration: F64 }` — Contact produced by a narrowphase collision test or solver step.
 - `pub struct Collision { pub hit: Bool pub normal: vecmath.Vec2 pub penetration: F64 }` — Result of a pure narrowphase collision query between two shapes.
 - `pub struct BroadphasePair { pub a: I64 pub b: I64 }` — Canonical broadphase candidate pair of dense body indices (`a < b`).
+- `pub struct Raycast2dHit { pub entity: I64 pub point: vecmath.Vec2 pub normal: vecmath.Vec2 pub distance: F64 }` — Hit record returned by `World2d.Raycast`.
 - `pub struct World2d { /* private fields */ }` — Deterministic 2D physics world. Create with `World2d.New(opts)`.
 - `pub fun World2d.New(opts: PhysicsOptions) -> Result[^World2d,PhysicsError]` — Creates an empty world after validating all options and limits.
 - `pub fun World2d.AddBody(var self, body: Body) -> Result[Unit,PhysicsError]` — Adds a validated body; rejects duplicates, invalid data, and the body limit.

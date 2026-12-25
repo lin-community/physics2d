@@ -1,0 +1,121 @@
+//! Input validation and shape-copy helpers for `World2d`.
+
+import core.math
+import vecmath
+
+fun IsFiniteVec(v: vecmath.Vec2) -> Bool {
+	math.IsFinite(v.x) && math.IsFinite(v.y)
+}
+
+fun ConfigError(msg: String) -> PhysicsError {
+	PhysicsError.New(.InvalidConfig, msg)
+}
+
+fun BodyError(msg: String) -> PhysicsError {
+	PhysicsError.New(.InvalidBody, msg)
+}
+
+fun ValidatePolygon(verts: List[vecmath.Vec2], maxVerts: I64) -> Bool {
+	let n = verts.Len()
+	if n < 3 || n > maxVerts {
+		return false
+	}
+	var i = 0
+	for i < n {
+		let v = verts[i]
+		if !math.IsFinite(v.x) || !math.IsFinite(v.y) {
+			return false
+		}
+		i += 1
+	}
+	// Strictly convex CCW: every consecutive turn is strictly positive and finite.
+	i = 0
+	for i < n {
+		let v0 = verts[i]
+		let i1 = if i + 1 < n { i + 1 } else { 0 }
+		let i2 = if i + 2 < n { i + 2 } else { i + 2 - n }
+		let v1 = verts[i1]
+		let v2 = verts[i2]
+		let e0x = v1.x - v0.x
+		let e0y = v1.y - v0.y
+		let e1x = v2.x - v1.x
+		let e1y = v2.y - v1.y
+		let turn = e0x * e1y - e0y * e1x
+		if !math.IsFinite(turn) || !(turn > 0.0) {
+			return false
+		}
+		i += 1
+	}
+	// Global convexity: every vertex lies on or to the left of every directed edge.
+	i = 0
+	for i < n {
+		let a = verts[i]
+		let b = verts[if i + 1 < n { i + 1 } else { 0 }]
+		let ex = b.x - a.x
+		let ey = b.y - a.y
+		if !(ex * ex + ey * ey > 0.0) {
+			return false
+		}
+		var k = 0
+		for k < n {
+			let p = verts[k]
+			let side = ex * (p.y - a.y) - ey * (p.x - a.x)
+			if !math.IsFinite(side) || side < 0.0 {
+				return false
+			}
+			k += 1
+		}
+		i += 1
+	}
+	true
+}
+
+fun ValidateShape(shape: Shape, maxVerts: I64) -> Bool {
+	match shape {
+		.Circle{ radius } => math.IsFinite(radius) && radius > 0.0
+		.Aabb{ halfX; halfY } => math.IsFinite(halfX) && halfX > 0.0 && math.IsFinite(halfY) && halfY > 0.0
+		.Polygon{ verts } => ValidatePolygon(verts, maxVerts)
+	}
+}
+
+fun ValidateBody(body: Body, opts: PhysicsOptions) -> Bool {
+	if !IsFiniteVec(body.pos) || !IsFiniteVec(body.vel) {
+		return false
+	}
+	if !math.IsFinite(body.mass) {
+		return false
+	}
+	if body.isStatic {
+		if body.mass < 0.0 {
+			return false
+		}
+	} else {
+		if !(body.mass > 0.0) {
+			return false
+		}
+	}
+	if !math.IsFinite(body.restitution) || body.restitution < 0.0 || body.restitution > 1.0 {
+		return false
+	}
+	if !math.IsFinite(body.friction) || body.friction < 0.0 || body.friction > 1.0 {
+		return false
+	}
+	ValidateShape(body.shape, opts.limits.maxPolygonVerts)
+}
+
+fun CopyShape(shape: Shape) -> Shape {
+	match shape {
+		.Circle{ radius } => .Circle{ radius: radius }
+		.Aabb{ halfX; halfY } => .Aabb{ halfX: halfX; halfY: halfY }
+		.Polygon{ verts } => {
+			let copy: List[vecmath.Vec2] = []
+			var i = 0
+			let n = verts.Len()
+			for i < n {
+				copy.Push(verts[i])
+				i += 1
+			}
+			.Polygon{ verts: copy }
+		}
+	}
+}

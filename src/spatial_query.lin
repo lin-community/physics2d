@@ -1,0 +1,468 @@
+//! Spatial hash query and read-only DDA raycast methods, plus `World2d` query entry points.
+
+import core.math
+import vecmath
+
+const MAX_QUERY_CELLS: I64 = 256
+const MAX_RAY_DDA_STEPS: I64 = 512
+const DDA_INF: F64 = 1e308
+
+@NoGC
+fun RangeWithinCellLimits(region: vecmath.Aabb2, cellSize: F64) -> Bool {
+	let limit = CELL_COORD_LIMIT as F64
+	math.Abs(region.min.x / cellSize) < limit && math.Abs(region.max.x / cellSize) < limit &&
+		math.Abs(region.min.y / cellSize) < limit && math.Abs(region.max.y / cellSize) < limit
+}
+
+@NoGC
+fun ShouldFallbackToLinear(range: CellRange) -> Bool {
+	let nx = range.maxX - range.minX + 1
+	let ny = range.maxY - range.minY + 1
+	nx <= 0 || ny <= 0 || nx > MAX_CELL_SPAN || ny > MAX_CELL_SPAN || nx * ny > MAX_QUERY_CELLS
+}
+
+def SpatialHash {
+	/// Queries dense body indices whose AABB overlaps `region` using the reusable stamp buffer.
+	///
+	/// Falls back to linear scanning when `region` is huge or exceeds `MAX_QUERY_CELLS`.
+	pub fun QueryAabbPacked(var self, region: vecmath.Aabb2) -> List[I64] {
+		let out: List[I64] = []
+		if !IsFiniteAabb(region) {
+			return out
+		}
+		let n = self.aabbs.Len()
+		if n <= 0 {
+			return out
+		}
+		if !RangeWithinCellLimits(region, self.cellSize) {
+			var i = 0
+			for i < n {
+				if self.aabbs[i].Intersects(region) {
+					out.Push(i)
+				}
+				i += 1
+			}
+			return out
+		}
+		let range = CellRangeOf(region, self.cellSize)
+		if ShouldFallbackToLinear(range) {
+			var i = 0
+			for i < n {
+				if self.aabbs[i].Intersects(region) {
+					out.Push(i)
+				}
+				i += 1
+			}
+			return out
+		}
+		self.stampId += 1
+		if self.stampId >= STAMP_RESET_LIMIT {
+			var si = 0
+			for si < self.stamps.Len() {
+				self.stamps[si] = 0
+				si += 1
+			}
+			self.stampId = 1
+		}
+		let stamp = self.stampId
+		var oi = 0
+		let on = self.oversized.Len()
+		for oi < on {
+			let idx = self.oversized[oi]
+			if self.aabbs[idx].Intersects(region) {
+				out.Push(idx)
+			}
+			oi += 1
+		}
+		var cy = range.minY
+		for cy <= range.maxY {
+			var cx = range.minX
+			for cx <= range.maxX {
+				let bid = self.FindBucket(CellKey(cx, cy))
+				if bid >= 0 {
+					let bucket = self.bucketLists[bid]
+					var k = 0
+					let bn = bucket.Len()
+					for k < bn {
+						let idx = bucket[k]
+						if self.stamps[idx] != stamp {
+							self.stamps[idx] = stamp
+							if self.aabbs[idx].Intersects(region) {
+								out.Push(idx)
+							}
+						}
+						k += 1
+					}
+				}
+				cx += 1
+			}
+			cy += 1
+		}
+		out
+	}
+
+	/// Thread-safe read-only AABB query (no mutation of internal stamp buffers).
+	fun QueryAabbReadOnly(self, region: vecmath.Aabb2, out: List[I64]) {
+		if !IsFiniteAabb(region) {
+			return
+		}
+		let n = self.aabbs.Len()
+		if n <= 0 {
+			return
+		}
+		if !RangeWithinCellLimits(region, self.cellSize) {
+			var i = 0
+			for i < n {
+				if self.aabbs[i].Intersects(region) {
+					out.Push(i)
+				}
+				i += 1
+			}
+			return
+		}
+		let range = CellRangeOf(region, self.cellSize)
+		if ShouldFallbackToLinear(range) {
+			var i = 0
+			for i < n {
+				if self.aabbs[i].Intersects(region) {
+					out.Push(i)
+				}
+				i += 1
+			}
+			return
+		}
+		var oi = 0
+		let on = self.oversized.Len()
+		for oi < on {
+			let idx = self.oversized[oi]
+			if self.aabbs[idx].Intersects(region) {
+				out.Push(idx)
+			}
+			oi += 1
+		}
+		let nx = range.maxX - range.minX + 1
+		let ny = range.maxY - range.minY + 1
+		if nx * ny == 1 {
+			let bid = self.FindBucket(CellKey(range.minX, range.minY))
+			if bid >= 0 {
+				let bucket = self.bucketLists[bid]
+				var k = 0
+				let bn = bucket.Len()
+				for k < bn {
+					let idx = bucket[k]
+					if self.aabbs[idx].Intersects(region) {
+						out.Push(idx)
+					}
+					k += 1
+				}
+			}
+			return
+		}
+		let seen: Map[I64, Bool] = [:]
+		var cy = range.minY
+		for cy <= range.maxY {
+			var cx = range.minX
+			for cx <= range.maxX {
+				let bid = self.FindBucket(CellKey(cx, cy))
+				if bid >= 0 {
+					let bucket = self.bucketLists[bid]
+					var k = 0
+					let bn = bucket.Len()
+					for k < bn {
+						let idx = bucket[k]
+						if !seen.GetOr(idx, false) {
+							seen.Set(idx, true)
+							if self.aabbs[idx].Intersects(region) {
+								out.Push(idx)
+							}
+						}
+						k += 1
+					}
+				}
+				cx += 1
+			}
+			cy += 1
+		}
+	}
+
+	fun RaycastLinearNonBig(
+		self,
+		origin: vecmath.Vec2,
+		unitDir: vecmath.Vec2,
+		entities: List[I64],
+		poses: List[vecmath.Vec2],
+		shapes: List[Shape],
+		foundIn: Bool,
+		bestDistIn: F64,
+		bestEntityIn: I64,
+		bestPointIn: vecmath.Vec2,
+		bestNormalIn: vecmath.Vec2
+	) -> ?Raycast2dHit {
+		var found = foundIn
+		var bestDist = bestDistIn
+		var bestEntity = bestEntityIn
+		var bestPoint = bestPointIn
+		var bestNormal = bestNormalIn
+		let n = self.aabbs.Len()
+		var i = 0
+		for i < n {
+			if !self.bigFlags[i] && RayIntersectsAabb(origin, unitDir, bestDist, self.aabbs[i]) {
+				let hit = RaycastShape(origin, unitDir, bestDist, poses[i], shapes[i])
+				if hit.hit {
+					let ent = entities[i]
+					if !found || hit.distance < bestDist || (hit.distance == bestDist && ent < bestEntity) {
+						found = true
+						bestDist = hit.distance
+						bestEntity = ent
+						bestPoint = hit.point
+						bestNormal = hit.normal
+					}
+				}
+			}
+			i += 1
+		}
+		if !found {
+			return .None
+		}
+		.Some(Raycast2dHit{
+			entity: bestEntity
+			point: bestPoint
+			normal: bestNormal
+			distance: bestDist
+		})
+	}
+
+	/// Read-only raycast across the spatial hash using 2D DDA grid traversal with linear fallback.
+	fun RaycastBodies(
+		self,
+		origin: vecmath.Vec2,
+		unitDir: vecmath.Vec2,
+		maxDist: F64,
+		entities: List[I64],
+		poses: List[vecmath.Vec2],
+		shapes: List[Shape]
+	) -> ?Raycast2dHit {
+		let n = self.aabbs.Len()
+		if n <= 0 {
+			return .None
+		}
+		var found = false
+		var bestDist = maxDist
+		var bestEntity: I64 = 0
+		var bestPoint = vecmath.Vec2.Zero()
+		var bestNormal = vecmath.Vec2.Zero()
+
+		// Test oversized bodies first so bestDist tightens early.
+		var oi = 0
+		let on = self.oversized.Len()
+		for oi < on {
+			let idx = self.oversized[oi]
+			if RayIntersectsAabb(origin, unitDir, bestDist, self.aabbs[idx]) {
+				let hit = RaycastShape(origin, unitDir, bestDist, poses[idx], shapes[idx])
+				if hit.hit {
+					let ent = entities[idx]
+					if !found || hit.distance < bestDist || (hit.distance == bestDist && ent < bestEntity) {
+						found = true
+						bestDist = hit.distance
+						bestEntity = ent
+						bestPoint = hit.point
+						bestNormal = hit.normal
+					}
+				}
+			}
+			oi += 1
+		}
+
+		let endXWorld = origin.x + unitDir.x * maxDist
+		let endYWorld = origin.y + unitDir.y * maxDist
+		let limit = CELL_COORD_LIMIT as F64
+		let cs = self.cellSize
+		let coordsOk = math.IsFinite(endXWorld) && math.IsFinite(endYWorld) &&
+			math.Abs(origin.x / cs) < limit && math.Abs(origin.y / cs) < limit &&
+			math.Abs(endXWorld / cs) < limit && math.Abs(endYWorld / cs) < limit
+		if !coordsOk {
+			return self.RaycastLinearNonBig(
+				origin,
+				unitDir,
+				entities,
+				poses,
+				shapes,
+				found,
+				bestDist,
+				bestEntity,
+				bestPoint,
+				bestNormal
+			)
+		}
+
+		var cx = CellCoord(origin.x, cs)
+		var cy = CellCoord(origin.y, cs)
+		let endCx = CellCoord(endXWorld, cs)
+		let endCy = CellCoord(endYWorld, cs)
+		let spanSteps = math.Abs((endCx - cx) as F64) + math.Abs((endCy - cy) as F64)
+		if spanSteps > MAX_RAY_DDA_STEPS as F64 {
+			return self.RaycastLinearNonBig(
+				origin,
+				unitDir,
+				entities,
+				poses,
+				shapes,
+				found,
+				bestDist,
+				bestEntity,
+				bestPoint,
+				bestNormal
+			)
+		}
+
+		var stepX: I64 = 0
+		var tMaxX = DDA_INF
+		var tDeltaX = DDA_INF
+		if unitDir.x > 0.0 {
+			stepX = 1
+			let tx = ((cx + 1) as F64 * cs - origin.x) / unitDir.x
+			let dx = cs / unitDir.x
+			if math.IsFinite(tx) && math.IsFinite(dx) {
+				tMaxX = tx
+				tDeltaX = dx
+			}
+		} else if unitDir.x < 0.0 {
+			stepX = -1
+			let tx = (cx as F64 * cs - origin.x) / unitDir.x
+			let dx = -cs / unitDir.x
+			if math.IsFinite(tx) && math.IsFinite(dx) {
+				tMaxX = tx
+				tDeltaX = dx
+			}
+		}
+
+		var stepY: I64 = 0
+		var tMaxY = DDA_INF
+		var tDeltaY = DDA_INF
+		if unitDir.y > 0.0 {
+			stepY = 1
+			let ty = ((cy + 1) as F64 * cs - origin.y) / unitDir.y
+			let dy = cs / unitDir.y
+			if math.IsFinite(ty) && math.IsFinite(dy) {
+				tMaxY = ty
+				tDeltaY = dy
+			}
+		} else if unitDir.y < 0.0 {
+			stepY = -1
+			let ty = (cy as F64 * cs - origin.y) / unitDir.y
+			let dy = -cs / unitDir.y
+			if math.IsFinite(ty) && math.IsFinite(dy) {
+				tMaxY = ty
+				tDeltaY = dy
+			}
+		}
+
+		let maxSteps = spanSteps as I64 + 2
+		var steps: I64 = 0
+		for steps <= maxSteps {
+			let bid = self.FindBucket(CellKey(cx, cy))
+			if bid >= 0 {
+				let bucket = self.bucketLists[bid]
+				var k = 0
+				let bn = bucket.Len()
+				for k < bn {
+					let idx = bucket[k]
+					if RayIntersectsAabb(origin, unitDir, bestDist, self.aabbs[idx]) {
+						let hit = RaycastShape(origin, unitDir, bestDist, poses[idx], shapes[idx])
+						if hit.hit {
+							let ent = entities[idx]
+							if !found || hit.distance < bestDist || (hit.distance == bestDist && ent < bestEntity) {
+								found = true
+								bestDist = hit.distance
+								bestEntity = ent
+								bestPoint = hit.point
+								bestNormal = hit.normal
+							}
+						}
+					}
+					k += 1
+				}
+			}
+			if cx == endCx && cy == endCy {
+				break
+			}
+			var tEnter = 0.0
+			if tMaxX < tMaxY {
+				tEnter = tMaxX
+				if found && tEnter > bestDist + 1e-12 {
+					break
+				}
+				cx += stepX
+				tMaxX += tDeltaX
+			} else {
+				tEnter = tMaxY
+				if found && tEnter > bestDist + 1e-12 {
+					break
+				}
+				cy += stepY
+				tMaxY += tDeltaY
+			}
+			if tEnter > maxDist + 1e-12 {
+				break
+			}
+			steps += 1
+		}
+		if !found {
+			return .None
+		}
+		.Some(Raycast2dHit{
+			entity: bestEntity
+			point: bestPoint
+			normal: bestNormal
+			distance: bestDist
+		})
+	}
+}
+
+def World2d {
+	fun WakeOverlapping(var self, region: vecmath.Aabb2) {
+		if !self.opts.allowSleeping {
+			return
+		}
+		let candidates: List[I64] = []
+		self.hash.QueryAabbReadOnly(region, candidates)
+		var i = 0
+		let n = candidates.Len()
+		for i < n {
+			let idx = candidates[i]
+			if !self.isStatics[idx] && self.sleepings[idx] {
+				self.sleepings[idx] = false
+				self.sleepTimers[idx] = 0.0
+			}
+			i += 1
+		}
+	}
+
+	/// Casts a ray starting at `origin` in direction `dir` (normalized internally) up to `maxDist`.
+	/// Returns the closest hit across all bodies, or `.None` when nothing is hit or inputs are invalid/non-finite.
+	pub fun Raycast(self, origin: vecmath.Vec2, dir: vecmath.Vec2, maxDist: F64) -> ?Raycast2dHit {
+		if !IsFiniteVec(origin) || !math.IsFinite(maxDist) || maxDist < 0.0 {
+			return .None
+		}
+		let unitDir = match NormalizeRayDir(dir) {
+			.Some(u) => u
+			.None => return .None
+		}
+		self.hash.RaycastBodies(origin, unitDir, maxDist, self.entities, self.poses, self.shapes)
+	}
+
+	/// Returns all entity ids whose world-space AABB overlaps `region` (in deterministic ascending entity order).
+	pub fun QueryAabb(self, region: vecmath.Aabb2) -> List[I64] {
+		let dense: List[I64] = []
+		self.hash.QueryAabbReadOnly(region, dense)
+		let out: List[I64] = []
+		var i = 0
+		let n = dense.Len()
+		for i < n {
+			out.Push(self.entities[dense[i]])
+			i += 1
+		}
+		SortI64Ascending(out)
+		out
+	}
+}

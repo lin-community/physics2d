@@ -68,7 +68,11 @@ fun BenchArenaWorld(count: I64) -> ^World2d {
 		let x = -29.25 + col as F64 * 1.5
 		let y = 1.5 + row as F64 * 1.3
 		let r = 0.45 + (k % 5) as F64 * 0.02
-		let shape: Shape = if k % 2 == 0 { .Circle{ radius: r } } else { .Aabb{ halfX: r; halfY: r } }
+		let shape: Shape = if k % 2 == 0 {
+			.Circle{ radius: r }
+		} else {
+			.Aabb{ halfX: r; halfY: r }
+		}
 		BenchAdd(w, Body{
 			entity: k as I64
 			pos: vecmath.Vec2.New(x, y)
@@ -192,7 +196,160 @@ fun BenchSolver200Contacts(b: ^testing.Bench) {
 			vels.Set(k * 2, vecmath.Vec2.New(5.0, 0.0))
 			k += 1
 		}
-		SolveContacts(poses, vels, invMasses, restitutions, frictions, contactA, contactB, contactNx, contactNy, contactPen, normalImpulses, tangentImpulses, velocityBias, contactMu, 6, dt)
+		SolveContacts(
+			poses,
+			vels,
+			invMasses,
+			restitutions,
+			frictions,
+			contactA,
+			contactB,
+			contactNx,
+			contactNy,
+			contactPen,
+			normalImpulses,
+			tangentImpulses,
+			velocityBias,
+			contactMu,
+			6,
+			dt
+		)
 		b.Keep(vels[0].x)
+	})
+}
+
+@Bench
+fun BenchStep500BodiesSleeping(b: ^testing.Bench) {
+	let opts = PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		maxSubSteps: 4
+		solverIterations: 6
+		cellSize: 2.0
+		allowSleeping: true
+		sleepSpeedThreshold: 0.08
+		sleepTimeThresholdMs: 300.0
+	}
+	let w = match World2d.New(opts) {
+		.Ok(world) => world
+		.Err(e) => panic ("bench World2d.New failed: " + e.ToString())
+	}
+	BenchAdd(w, Body{
+		entity: 1000000
+		pos: vecmath.Vec2.New(0.0, -1.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 60.0; halfY: 1.0 }
+		mass: 0.0
+		restitution: 0.0
+		friction: 0.6
+		isStatic: true
+	})
+	var k = 0
+	for k < 500 {
+		let col = k % 50
+		let row = k / 50
+		BenchAdd(w, Body{
+			entity: k as I64
+			pos: vecmath.Vec2.New(-27.0 + col as F64 * 1.1, 0.5 + row as F64 * 1.02)
+			vel: vecmath.Vec2.Zero()
+			shape: .Aabb{ halfX: 0.48; halfY: 0.48 }
+			mass: 1.0
+			restitution: 0.0
+			friction: 0.6
+			sleeping: true
+		})
+		k += 1
+	}
+	b.Iter(() => {
+		BenchStepOk(w, 16.6667)
+		b.Keep(w.ContactCount())
+	})
+}
+
+fun BenchQueryWorld1000() -> ^World2d {
+	let opts = PhysicsOptions{ gravity: vecmath.Vec2.Zero(); fixedDtMs: 16.6667; cellSize: 4.0 }
+	let w = match World2d.New(opts) {
+		.Ok(world) => world
+		.Err(e) => panic ("bench World2d.New failed: " + e.ToString())
+	}
+	var state: U64 = 20261225u64
+	var i = 0
+	for i < 1000 {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let ux = (state >> 11u64) as F64 / 9007199254740992.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let uy = (state >> 11u64) as F64 / 9007199254740992.0
+		let shape: Shape = if i % 2 == 0 {
+			.Circle{ radius: 0.8 }
+		} else {
+			.Aabb{ halfX: 0.8; halfY: 0.6 }
+		}
+		BenchAdd(w, Body{
+			entity: i as I64
+			pos: vecmath.Vec2.New((ux - 0.5) * 120.0, (uy - 0.5) * 120.0)
+			vel: vecmath.Vec2.Zero()
+			shape: shape
+			mass: 1.0
+		})
+		i += 1
+	}
+	w
+}
+
+@Bench
+fun BenchRaycastWorld1000(b: ^testing.Bench) {
+	let w = BenchQueryWorld1000()
+	let origins: List[vecmath.Vec2] = []
+	let dirs: List[vecmath.Vec2] = []
+	var state: U64 = 42424242u64
+	var i = 0
+	for i < 64 {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let ox = ((state >> 11u64) as F64 / 9007199254740992.0 - 0.5) * 120.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let oy = ((state >> 11u64) as F64 / 9007199254740992.0 - 0.5) * 120.0
+		let angle = i as F64 * (2.0 * math.PI / 64.0)
+		origins.Push(vecmath.Vec2.New(ox, oy))
+		dirs.Push(vecmath.Vec2.New(math.Cos(angle), math.Sin(angle)))
+		i += 1
+	}
+	b.Iter(() => {
+		var hitSum: I64 = 0
+		var r = 0
+		for r < 64 {
+			match w.Raycast(origins[r], dirs[r], 80.0) {
+				.Some(h) => {
+					hitSum += h.entity + 1
+				}
+				.None => {}
+			}
+			r += 1
+		}
+		b.Keep(hitSum)
+	})
+}
+
+@Bench
+fun BenchQueryAabbWorld1000(b: ^testing.Bench) {
+	let w = BenchQueryWorld1000()
+	let regions: List[vecmath.Aabb2] = []
+	var state: U64 = 987654321u64
+	var i = 0
+	for i < 64 {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let cx = ((state >> 11u64) as F64 / 9007199254740992.0 - 0.5) * 110.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let cy = ((state >> 11u64) as F64 / 9007199254740992.0 - 0.5) * 110.0
+		regions.Push(vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.New(cx, cy), vecmath.Vec2.New(6.0, 6.0)))
+		i += 1
+	}
+	b.Iter(() => {
+		var countSum: I64 = 0
+		var r = 0
+		for r < 64 {
+			countSum += w.QueryAabb(regions[r]).Len()
+			r += 1
+		}
+		b.Keep(countSum)
 	})
 }
