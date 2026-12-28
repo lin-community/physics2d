@@ -114,7 +114,7 @@ fun RaycastCircle(
 	unitDir: vecmath.Vec2,
 	maxDist: F64,
 	center: vecmath.Vec2,
-	radius: F64
+	radius: F64,
 ) -> RayShapeHit {
 	let ocx = origin.x - center.x
 	let ocy = origin.y - center.y
@@ -179,7 +179,7 @@ fun RaycastAabb(
 	maxDist: F64,
 	center: vecmath.Vec2,
 	halfX: F64,
-	halfY: F64
+	halfY: F64,
 ) -> RayShapeHit {
 	let minX = center.x - halfX
 	let maxX = center.x + halfX
@@ -282,7 +282,7 @@ fun RaycastPolygon(
 	unitDir: vecmath.Vec2,
 	maxDist: F64,
 	pos: vecmath.Vec2,
-	verts: List[vecmath.Vec2]
+	verts: List[vecmath.Vec2],
 ) -> RayShapeHit {
 	let n = verts.Len()
 	if n < 3 {
@@ -356,7 +356,7 @@ fun RaycastShape(
 	unitDir: vecmath.Vec2,
 	maxDist: F64,
 	pos: vecmath.Vec2,
-	shape: Shape
+	shape: Shape,
 ) -> RayShapeHit {
 	match shape {
 		.Circle{ radius } => RaycastCircle(origin, unitDir, maxDist, pos, radius)

@@ -38,7 +38,7 @@ pub fun SolveContacts(
 	velocityBias: List[F64],
 	contactMu: List[F64],
 	iterations: I64,
-	dt: F64
+	dt: F64,
 ) -> Unit {
 	let count = contactA.Len()
 	if count <= 0 || iterations <= 0 {

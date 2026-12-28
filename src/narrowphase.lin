@@ -48,13 +48,13 @@ pub fun ShapeAabb(pos: vecmath.Vec2, shape: Shape) -> vecmath.Aabb2 {
 		.Circle{ radius } => {
 			vecmath.Aabb2.New(
 				vecmath.Vec2.New(pos.x - radius, pos.y - radius),
-				vecmath.Vec2.New(pos.x + radius, pos.y + radius)
+				vecmath.Vec2.New(pos.x + radius, pos.y + radius),
 			)
 		}
 		.Aabb{ halfX; halfY } => {
 			vecmath.Aabb2.New(
 				vecmath.Vec2.New(pos.x - halfX, pos.y - halfY),
-				vecmath.Vec2.New(pos.x + halfX, pos.y + halfY)
+				vecmath.Vec2.New(pos.x + halfX, pos.y + halfY),
 			)
 		}
 		.Polygon{ verts } => {

@@ -90,10 +90,10 @@ fun BenchArenaWorld(count: I64) -> ^World2d {
 @Bench
 fun BenchStep500Bodies(b: ^testing.Bench) {
 	let w = BenchArenaWorld(500)
-	b.Iter(() => {
+	b.Iter { =>
 		BenchStepOk(w, 16.6667)
 		b.Keep(w.ContactCount())
-	})
+	}
 }
 
 @Bench
@@ -116,10 +116,10 @@ fun BenchBroadphase1000Bodies(b: ^testing.Bench) {
 		i += 1
 	}
 	let hash = SpatialHash.New(4.0)
-	b.Iter(() => {
+	b.Iter { =>
 		let pairs = hash.FindPairsPacked(poses, shapes)
 		b.Keep(pairs.Len())
-	})
+	}
 }
 
 @Bench
@@ -142,7 +142,7 @@ fun BenchOverlapPolygonSat(b: ^testing.Bench) {
 	let shapeB: Shape = .Polygon{ verts: vertsB }
 	let pa = vecmath.Vec2.New(0.0, 0.0)
 	let pb = vecmath.Vec2.New(0.35, 0.2)
-	b.Iter(() => { b.Keep(Collide(pa, shapeA, pb, shapeB)) })
+	b.Iter { => b.Keep(Collide(pa, shapeA, pb, shapeB)) }
 }
 
 @Bench
@@ -187,7 +187,7 @@ fun BenchSolver200Contacts(b: ^testing.Bench) {
 		i += 1
 	}
 	let dt = 16.6667 / 1000.0
-	b.Iter(() => {
+	b.Iter { =>
 		var k = 0
 		for k < count {
 			let x = k as F64 * 1.1
@@ -212,10 +212,10 @@ fun BenchSolver200Contacts(b: ^testing.Bench) {
 			velocityBias,
 			contactMu,
 			6,
-			dt
+			dt,
 		)
 		b.Keep(vels[0].x)
-	})
+	}
 }
 
 @Bench
@@ -260,10 +260,10 @@ fun BenchStep500BodiesSleeping(b: ^testing.Bench) {
 		})
 		k += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		BenchStepOk(w, 16.6667)
 		b.Keep(w.ContactCount())
-	})
+	}
 }
 
 fun BenchQueryWorld1000() -> ^World2d {
@@ -313,7 +313,7 @@ fun BenchRaycastWorld1000(b: ^testing.Bench) {
 		dirs.Push(vecmath.Vec2.New(math.Cos(angle), math.Sin(angle)))
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		var hitSum: I64 = 0
 		var r = 0
 		for r < 64 {
@@ -326,7 +326,7 @@ fun BenchRaycastWorld1000(b: ^testing.Bench) {
 			r += 1
 		}
 		b.Keep(hitSum)
-	})
+	}
 }
 
 @Bench
@@ -343,7 +343,7 @@ fun BenchQueryAabbWorld1000(b: ^testing.Bench) {
 		regions.Push(vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.New(cx, cy), vecmath.Vec2.New(6.0, 6.0)))
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		var countSum: I64 = 0
 		var r = 0
 		for r < 64 {
@@ -351,5 +351,5 @@ fun BenchQueryAabbWorld1000(b: ^testing.Bench) {
 			r += 1
 		}
 		b.Keep(countSum)
-	})
+	}
 }

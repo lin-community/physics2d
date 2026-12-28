@@ -71,7 +71,7 @@ fun StressCompareBroadphase(
 	cellSize: F64,
 	expectOversized: Bool,
 	brute: Map[I64, Bool],
-	bruteCount: I64
+	bruteCount: I64,
 ) {
 	let n = bodies.Len()
 	let hash = SpatialHash.New(cellSize)

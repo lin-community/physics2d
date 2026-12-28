@@ -90,7 +90,7 @@ fun QBodyOf(t: ^testing.Test, w: ^World2d, entity: I64) -> Body {
 fun QAssertNear(t: ^testing.Test, actual: F64, expected: F64, eps: F64, label: String) {
 	t.Assert(
 		math.IsFinite(actual) && math.Abs(actual - expected) <= eps,
-		label + " expected=" + expected.ToString() + " actual=" + actual.ToString()
+		label + " expected=" + expected.ToString() + " actual=" + actual.ToString(),
 	)
 }
 
@@ -101,7 +101,7 @@ fun QAssertHit(
 	expectedDist: F64,
 	nx: F64,
 	ny: F64,
-	label: String
+	label: String,
 ) {
 	match res {
 		.Some(h) => {
@@ -284,7 +284,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		4.0,
 		-1.0,
 		0.0,
-		"circle front hit"
+		"circle front hit",
 	)
 	t.Assert(w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), 3.99).IsNone(), "circle before maxDist")
 	QAssertHit(t, w.Raycast(vecmath.Vec2.Zero(), vecmath.Vec2.UnitX(), 4.0), 10, 4.0, -1.0, 0.0, "circle exact maxDist")
@@ -295,7 +295,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		0.0,
 		0.0,
 		-1.0,
-		"circle origin inside"
+		"circle origin inside",
 	)
 	QAssertHit(
 		t,
@@ -304,7 +304,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		0.0,
 		-1.0,
 		0.0,
-		"circle maxDist=0 inside"
+		"circle maxDist=0 inside",
 	)
 	t.Assert(w.Raycast(vecmath.Vec2.New(2.0, 0.0), vecmath.Vec2.New(-1.0, 0.0), 2.0).IsNone(), "circle behind ray")
 
@@ -317,7 +317,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		3.0,
 		0.0,
 		1.0,
-		"aabb top hit"
+		"aabb top hit",
 	)
 	QAssertHit(
 		t,
@@ -326,7 +326,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		0.0,
 		-1.0,
 		0.0,
-		"aabb origin inside"
+		"aabb origin inside",
 	)
 	t.Assert(w.Raycast(vecmath.Vec2.New(3.0, 0.0), vecmath.Vec2.UnitY(), 20.0).IsNone(), "aabb parallel miss")
 
@@ -342,7 +342,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		0.0,
 		0.0,
 		-1.0,
-		"hex origin inside"
+		"hex origin inside",
 	)
 
 	// Tie-breaking: two overlapping bodies at origin -> smaller entity id wins.
@@ -368,7 +368,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		2.0,
 		-1.0,
 		0.0,
-		"tie break smaller entity"
+		"tie break smaller entity",
 	)
 
 	// Layer 2 adversarial inputs.
@@ -389,7 +389,7 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		4.0,
 		-1.0,
 		0.0,
-		"huge maxDist hits circle"
+		"huge maxDist hits circle",
 	)
 	QAssertHit(
 		t,
@@ -398,14 +398,18 @@ fun TestRaycastShapesAndAdversarial(t: ^testing.Test) {
 		4.0,
 		-1.0,
 		0.0,
-		"huge dir normalized"
+		"huge dir normalized",
 	)
 	t.Assert(w.Raycast(vecmath.Vec2.New(1e100, 0.0), vecmath.Vec2.UnitX(), 10.0).IsNone(), "huge origin misses cleanly")
 
 	// Non-finite and inverted QueryAabb regions.
 	t.Equal(w.QueryAabb(vecmath.Aabb2{ min: vecmath.Vec2.New(QNaN(), 0.0); max: vecmath.Vec2.One() }).Len(), 0)
 	t.Equal(w.QueryAabb(vecmath.Aabb2{ min: vecmath.Vec2.New(-QInf(), 0.0); max: vecmath.Vec2.One() }).Len(), 0)
-	t.Equal(w.QueryAabb(vecmath.Aabb2{ min: vecmath.Vec2.New(5.0, 5.0); max: vecmath.Vec2.New(0.0, 0.0) }).Len(), 0)
+	t.Equal(
+		w.QueryAabb(vecmath.Aabb2{ min: vecmath.Vec2.New(5.0, 5.0); max: vecmath.Vec2.New(0.0, 0.0) })
+			.Len(),
+		0,
+	)
 	// Huge region spanning far more than MAX_QUERY_CELLS falls back and returns all 3 entities sorted.
 	let huge = w.QueryAabb(vecmath.Aabb2{
 		min: vecmath.Vec2.New(-1e100, -1e100)
@@ -757,7 +761,7 @@ fun TestPile1000BodiesSleepAndDeterminism(t: ^testing.Test) {
 		t.Assert(
 			a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.vel.x == b.vel.x &&
 				a.vel.y == b.vel.y && a.sleeping == b.sleeping,
-			"deterministic sleep state"
+			"deterministic sleep state",
 		)
 		if a.sleeping {
 			sleepingCount += 1

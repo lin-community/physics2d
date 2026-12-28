@@ -196,7 +196,7 @@ def SpatialHash {
 		bestDistIn: F64,
 		bestEntityIn: I64,
 		bestPointIn: vecmath.Vec2,
-		bestNormalIn: vecmath.Vec2
+		bestNormalIn: vecmath.Vec2,
 	) -> ?Raycast2dHit {
 		var found = foundIn
 		var bestDist = bestDistIn
@@ -240,7 +240,7 @@ def SpatialHash {
 		maxDist: F64,
 		entities: List[I64],
 		poses: List[vecmath.Vec2],
-		shapes: List[Shape]
+		shapes: List[Shape],
 	) -> ?Raycast2dHit {
 		let n = self.aabbs.Len()
 		if n <= 0 {
@@ -291,7 +291,7 @@ def SpatialHash {
 				bestDist,
 				bestEntity,
 				bestPoint,
-				bestNormal
+				bestNormal,
 			)
 		}
 
@@ -311,7 +311,7 @@ def SpatialHash {
 				bestDist,
 				bestEntity,
 				bestPoint,
-				bestNormal
+				bestNormal,
 			)
 		}
 

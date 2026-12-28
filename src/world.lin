@@ -446,7 +446,7 @@ def World2d {
 				self.velocityBias,
 				self.contactMu,
 				self.opts.solverIterations,
-				dtSec
+				dtSec,
 			)
 			// Sync spatial hash AABBs/buckets for bodies moved by position correction.
 			var ui = 0
