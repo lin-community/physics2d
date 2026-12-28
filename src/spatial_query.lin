@@ -158,7 +158,8 @@ def SpatialHash {
 			}
 			return
 		}
-		let seen: Map[I64, Bool] = [:]
+		let startOut = out.Len()
+		var seen: ?Map[I64, Bool] = .None
 		var cy = range.minY
 		for cy <= range.maxY {
 			var cx = range.minX
@@ -170,10 +171,38 @@ def SpatialHash {
 					let bn = bucket.Len()
 					for k < bn {
 						let idx = bucket[k]
-						if !seen.GetOr(idx, false) {
-							seen.Set(idx, true)
-							if self.aabbs[idx].Intersects(region) {
-								out.Push(idx)
+						if self.aabbs[idx].Intersects(region) {
+							match seen {
+								.Some(m) => {
+									if !m.GetOr(idx, false) {
+										m.Set(idx, true)
+										out.Push(idx)
+									}
+								}
+								.None => {
+									var dup = false
+									var d = startOut
+									let outLen = out.Len()
+									for d < outLen {
+										if out[d] == idx {
+											dup = true
+											break
+										}
+										d += 1
+									}
+									if !dup {
+										out.Push(idx)
+										if outLen + 1 - startOut >= 64 {
+											let m: Map[I64, Bool] = [:]
+											var mi = startOut
+											for mi <= outLen {
+												m.Set(out[mi], true)
+												mi += 1
+											}
+											seen = .Some(m)
+										}
+									}
+								}
 							}
 						}
 						k += 1
