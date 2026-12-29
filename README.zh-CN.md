@@ -1,12 +1,14 @@
 # physics2d
 
+[English](README.md) | 简体中文
+
 纯 Lin 实现的确定性 2D 物理库：固定步长推进、空间哈希宽相、凸形状窄相、射线/AABB 查询、逐体休眠与无 GC 顺序冲量求解器。
 
 ## 特性
 
 - **确定性固定步长推进**：`World2d.Step(dtMs)` 完全由调用方注入毫秒（不读取系统时钟、无随机数、无全局可变状态），内部按 `fixedDtMs` 累积并最多执行 `maxSubSteps` 个固定子步。相同初态与调用序列得到逐位一致的状态。
 - **O(N) 空间哈希宽相**：复用平坦开放寻址格表与桶列表，跨 Pass 缓存 `CellRange` 消除重复计算，支持增量 `PushBody`/`UpdateBody`/`SwapRemoveBody` 维护与规范化 `(minId, maxId)` 对去重。跨越多格的大物体（如静态地面/侧墙）自动进入 oversized 列表单独检测，避免格表爆炸；常规刚体不做 O(N²) 全对扫描。
-- **线程安全空间查询（`Raycast` 与 `QueryAabb`）**：`World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` 提供 Circle、AABB 与凸逆时针 Polygon（Cyrus-Beck）的精确 `@NoGC` 解析求交，并在只读 2D DDA 网格遍历上加速（超大射线自动回退线性扫描）。`World2d.QueryAabb(region) -> List[I64]` 按升序确定性返回重叠实体 ID，不修改内部 stamp 缓冲，并发只读零数据竞争。
+- **线程安全空间查询（`Raycast` 与 `QueryAabb`）**：`World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` 提供 Circle、AABB 与凸逆时针 Polygon（Cyrus-Beck）的精确 `@NoGC` 解析求交，并在只读 2D DDA 网格遍历上加速（超大射线自动回退线性扫描）。`World2d.QueryAabb(region) -> List[I64]` 按升序确定性返回重叠实体 ID，不修改内部 stamp 缓冲，并发只读零数据竞争，并在小查询上避免 `Map` 分配（命中数 `>=64` 时回退至 `Map` 去重）。
 - **逐体休眠与唤醒**：`Body.sleeping` 在动态刚体连续 `sleepTimeThresholdMs` 保持低于 `sleepSpeedThreshold` 后跳过积分与静态/休眠配对（默认由 `PhysicsOptions.allowSleeping` 开启）。醒着刚体碰撞、`RemoveBody`、`SetBody` 会确定性唤醒相关休眠体；当全部动态刚体处于休眠态时，`Step` 直接快速返回。
 - **精确凸形状窄相（`@NoGC`）**：Circle–Circle、AABB–AABB、Circle–AABB（含圆心落在盒内的最近面处理）、Circle–凸多边形（最近边界点/内部包含）与凸多边形 SAT（Polygon/Polygon 与 AABB/Polygon）。接触法线有限、单位长、统一由 A 指向 B；零距离重合使用确定性回退法线 `(1, 0)`，绝不除零。
 - **Sequential Impulse 求解器（`@NoGC`）**：累积法向冲量、库伦切向摩擦冲量截断、带速度阈值的恢复系数、线性阻尼，以及带穿透 slop 与按步长缩放的 Baumgarte 因子位置修正。求解器缓冲全部由调用方复用，零堆分配。
@@ -18,10 +20,10 @@
 ```toml
 [dependencies]
 "lin-community/vecmath" = ">=0.1.5"
-"lin-community/physics2d" = "0.1.3"
+"lin-community/physics2d" = "0.1.4"
 ```
 
-需要 Lin `>=0.21.0`。
+需要 Lin `>=0.22.0`。
 
 ```bash
 lin fetch .
@@ -121,7 +123,7 @@ pub fun Main() -> I64 {
 
 ## 性能基线
 
-在空闲机器上使用隔离官方 Lin `0.21.3`（`aarch64-macos`，`LIN_HOME=lin/.lin/toolchains/0.21.3`）单队列串行实测，对比 `0.1.2`（Before）与 `0.1.3`（After）：
+历史基线，在空闲机器上使用隔离官方 Lin `0.21.3`（`aarch64-macos`，`LIN_HOME=lin/.lin/toolchains/0.21.3`）单队列串行实测，对比 `0.1.2`（Before）与 `0.1.3`（After），早于 `0.1.4` 小查询免 `Map` 快路径优化：
 
 ```bash
 $LIN bench . --samples 5 --time 200ms
@@ -139,7 +141,7 @@ $LIN bench . --samples 5 --time 200ms
 
 七个基准均通过 `b.Keep(...)` 消费结果，未缓存固定答案或关闭校验。
 
-说明：`BenchQueryAabbWorld1000` 在 64 次跨格查询下分配 `87.4 KB` / `1019 allocs/op`，系 `QueryAabbReadOnly` 为保证并发只读 `World2d.QueryAabb` 在 `--race` 下零数据竞争而刻意使用局部 `seen: Map[I64, Bool]`（不修改 `SpatialHash.stamps`）的权衡。单格查询会跳过 `Map` 分配；单线程零分配查询场景可直接调用 `SpatialHash.QueryAabbPacked`。
+说明：在历史 `0.1.3` 基线中，`BenchQueryAabbWorld1000` 在 64 次跨格查询下分配 `87.4 KB` / `1019 allocs/op`，系 `QueryAabbReadOnly` 为保证并发只读 `World2d.QueryAabb` 在 `--race` 下零数据竞争而使用局部 `seen: Map[I64, Bool]`（不修改 `SpatialHash.stamps`）的权衡。后续版本在小规模只读 AABB 查询上已避免 `Map` 分配（命中数 `>=64` 时回退至 `Map`）；单线程零分配查询场景可直接调用 `SpatialHash.QueryAabbPacked`。
 
 ## 测试
 

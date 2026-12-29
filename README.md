@@ -1,12 +1,14 @@
 # physics2d
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin deterministic 2D physics engine: fixed-step stepping, spatial hash broadphase, convex narrowphase, raycast/AABB queries, per-body sleeping, and a no-GC Sequential Impulse solver.
 
 ## Features
 
 - **Deterministic fixed-step stepping**: `World2d.Step(dtMs)` accepts caller-injected milliseconds (no clock, RNG, or global state), accumulates time, and runs at most `maxSubSteps` fixed `fixedDtMs` substeps. Identical initial state and call sequence produce bit-identical state.
 - **O(N) spatial hash broadphase**: a reusable flat open-addressed cell table with reusable bucket lists, cached per-body `CellRange` values across passes, incremental `PushBody`/`UpdateBody`/`SwapRemoveBody` maintenance, and canonical `(minId, maxId)` pair deduplication. Oversized shapes (such as static floors or walls spanning many cells) are routed to a dedicated list instead of exploding the cell table. Never performs an O(N²) full pair scan for regular bodies.
-- **Thread-safe spatial queries (`Raycast` & `QueryAabb`)**: `World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` uses exact analytic `@NoGC` ray kernels for Circle, AABB, and convex CCW Polygon (Cyrus-Beck) over a read-only 2D DDA grid traversal with linear fallback for huge rays. `World2d.QueryAabb(region) -> List[I64]` returns overlapping entity IDs in deterministic ascending order without mutating internal stamp buffers.
+- **Thread-safe spatial queries (`Raycast` & `QueryAabb`)**: `World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` uses exact analytic `@NoGC` ray kernels for Circle, AABB, and convex CCW Polygon (Cyrus-Beck) over a read-only 2D DDA grid traversal with linear fallback for huge rays. `World2d.QueryAabb(region) -> List[I64]` returns overlapping entity IDs in deterministic ascending order without mutating internal stamp buffers, avoiding `Map` allocation on small queries (with a `Map` fallback at `>=64` hits).
 - **Per-body sleeping & wake propagation**: `Body.sleeping` skips integration and static/sleeping pair checks once a dynamic body stays below `sleepSpeedThreshold` for `sleepTimeThresholdMs` (enabled by default via `PhysicsOptions.allowSleeping`). Waking happens deterministically on collision with an awake body, `RemoveBody`, or `SetBody`. When all dynamic bodies are asleep, `Step` returns immediately without running broadphase or solver.
 - **Exact convex narrowphase (`@NoGC`)**: Circle–Circle, AABB–AABB, Circle–AABB (including center-inside-box face resolution), Circle–Convex-Polygon (closest boundary point and containment), and Convex–Convex SAT (Polygon/Polygon, AABB/Polygon). Every contact normal is finite, unit length, and points from body A to body B; coincident centers use the deterministic fallback normal `(1, 0)` and never divide by zero.
 - **Sequential Impulse solver (`@NoGC`)**: accumulated normal impulses, clamped Coulomb friction impulses, restitution with a velocity threshold, linear damping, and Baumgarte positional correction with penetration slop and a dt-scaled factor. All solver buffers are caller-owned and reused.
@@ -18,10 +20,10 @@ Pure-Lin deterministic 2D physics engine: fixed-step stepping, spatial hash broa
 ```toml
 [dependencies]
 "lin-community/vecmath" = ">=0.1.5"
-"lin-community/physics2d" = "0.1.3"
+"lin-community/physics2d" = "0.1.4"
 ```
 
-Requires Lin `>=0.21.0`.
+Requires Lin `>=0.22.0`.
 
 ```bash
 lin fetch .
@@ -121,7 +123,7 @@ Material mixing is deterministic: contact restitution uses `max(eA, eB)` and fri
 
 ## Performance Baselines
 
-Measured idle and serially with isolated Lin `0.21.3` on `aarch64-macos` (`LIN_HOME=lin/.lin/toolchains/0.21.3`), comparing `0.1.2` (Before) vs `0.1.3` (After):
+Historical baseline measured idle and serially with isolated Lin `0.21.3` on `aarch64-macos` (`LIN_HOME=lin/.lin/toolchains/0.21.3`), comparing `0.1.2` (Before) vs `0.1.3` (After), prior to the `0.1.4` small-query `Map`-free fast path:
 
 ```bash
 $LIN bench . --samples 5 --time 200ms
@@ -139,7 +141,7 @@ $LIN bench . --samples 5 --time 200ms
 
 All seven benchmarks consume results through `b.Keep(...)` without caching fixed answers or bypassing validation.
 
-Note: `BenchQueryAabbWorld1000` allocates `87.4 KB` / `1019 allocs/op` across 64 multi-cell queries because `QueryAabbReadOnly` intentionally uses a per-call local `seen: Map[I64, Bool]` instead of mutating `SpatialHash.stamps`, keeping concurrent `World2d.QueryAabb` calls race-free under `--race`. Single-cell queries skip map allocation completely; callers seeking zero-alloc single-threaded queries can use `SpatialHash.QueryAabbPacked`.
+Note: In the historical `0.1.3` baseline, `BenchQueryAabbWorld1000` allocated `87.4 KB` / `1019 allocs/op` across 64 multi-cell queries because `QueryAabbReadOnly` used a per-call local `seen: Map[I64, Bool]` instead of mutating `SpatialHash.stamps`, keeping concurrent `World2d.QueryAabb` calls race-free under `--race`. Subsequent updates avoid `Map` allocation on small read-only AABB queries (falling back to `Map` at `>=64` hits); callers seeking zero-alloc single-threaded queries can use `SpatialHash.QueryAabbPacked`.
 
 ## Testing
 
