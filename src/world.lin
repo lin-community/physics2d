@@ -6,6 +6,7 @@ import core.math
 import vecmath
 
 const DEFAULT_FALLBACK_CELL_SIZE: F64 = 64.0
+const SYNC_STAMP_RESET_LIMIT: I64 = 9000000000000000000
 
 /// Deterministic 2D physics world. Create with `World2d.New(opts)`.
 pub struct World2d {
@@ -23,6 +24,7 @@ pub struct World2d {
 	isStatics: List[Bool]
 	sleepings: List[Bool]
 	sleepTimers: List[F64]
+	awakeDynamicCount: I64 = 0
 	accumulatorMs: F64
 	contactA: List[I64]
 	contactB: List[I64]
@@ -34,6 +36,10 @@ pub struct World2d {
 	tangentImpulses: List[F64]
 	velocityBias: List[F64]
 	contactMu: List[F64]
+	invSumMass: List[F64] = []
+	syncStamps: List[I64] = []
+	syncStampId: I64 = 0
+	wakeBuf: List[I64] = []
 }
 
 def World2d {
@@ -75,54 +81,37 @@ def World2d {
 			DEFAULT_FALLBACK_CELL_SIZE
 		}
 		let hash = SpatialHash.New(cell)
-		let entities: List[I64] = []
-		let indexByEntity: Map[I64, I64] = [:]
-		let shapes: List[Shape] = []
-		let poses: List[vecmath.Vec2] = []
-		let vels: List[vecmath.Vec2] = []
-		let masses: List[F64] = []
-		let invMasses: List[F64] = []
-		let restitutions: List[F64] = []
-		let frictions: List[F64] = []
-		let isStatics: List[Bool] = []
-		let sleepings: List[Bool] = []
-		let sleepTimers: List[F64] = []
-		let contactA: List[I64] = []
-		let contactB: List[I64] = []
-		let contactNx: List[F64] = []
-		let contactNy: List[F64] = []
-		let contactPen: List[F64] = []
-		let pubContacts: List[Contact] = []
-		let normalImpulses: List[F64] = []
-		let tangentImpulses: List[F64] = []
-		let velocityBias: List[F64] = []
-		let contactMu: List[F64] = []
 		.Ok(box World2d{
 			opts: opts
 			hash: hash
-			entities: entities
-			indexByEntity: indexByEntity
-			shapes: shapes
-			poses: poses
-			vels: vels
-			masses: masses
-			invMasses: invMasses
-			restitutions: restitutions
-			frictions: frictions
-			isStatics: isStatics
-			sleepings: sleepings
-			sleepTimers: sleepTimers
+			entities: []
+			indexByEntity: [:]
+			shapes: []
+			poses: []
+			vels: []
+			masses: []
+			invMasses: []
+			restitutions: []
+			frictions: []
+			isStatics: []
+			sleepings: []
+			sleepTimers: []
+			awakeDynamicCount: 0
 			accumulatorMs: 0.0
-			contactA: contactA
-			contactB: contactB
-			contactNx: contactNx
-			contactNy: contactNy
-			contactPen: contactPen
-			pubContacts: pubContacts
-			normalImpulses: normalImpulses
-			tangentImpulses: tangentImpulses
-			velocityBias: velocityBias
-			contactMu: contactMu
+			contactA: []
+			contactB: []
+			contactNx: []
+			contactNy: []
+			contactPen: []
+			pubContacts: []
+			normalImpulses: []
+			tangentImpulses: []
+			velocityBias: []
+			contactMu: []
+			invSumMass: []
+			syncStamps: []
+			syncStampId: 0
+			wakeBuf: []
 		})
 	}
 
@@ -157,6 +146,10 @@ def World2d {
 		} else {
 			0.0
 		})
+		self.syncStamps.Push(0)
+		if !body.isStatic && !asleep {
+			self.awakeDynamicCount += 1
+		}
 		self.hash.PushBody(ShapeAabb(body.pos, copied))
 		.Ok(.())
 	}
@@ -172,6 +165,9 @@ def World2d {
 			return false
 		}
 		self.WakeOverlapping(ShapeAabb(self.poses[idx], self.shapes[idx]).Expand(0.05))
+		if !self.isStatics[idx] && !self.sleepings[idx] {
+			self.awakeDynamicCount -= 1
+		}
 		self.hash.SwapRemoveBody(idx)
 		if idx != last {
 			let movedEntity = self.entities[last]
@@ -186,6 +182,7 @@ def World2d {
 			self.isStatics.Set(idx, self.isStatics[last])
 			self.sleepings.Set(idx, self.sleepings[last])
 			self.sleepTimers.Set(idx, self.sleepTimers[last])
+			self.syncStamps.Set(idx, 0)
 			self.indexByEntity.Set(movedEntity, idx)
 		}
 		_ = self.entities.Pop()
@@ -199,6 +196,7 @@ def World2d {
 		_ = self.isStatics.Pop()
 		_ = self.sleepings.Pop()
 		_ = self.sleepTimers.Pop()
+		_ = self.syncStamps.Pop()
 		_ = self.indexByEntity.Delete(entity)
 		true
 	}
@@ -236,6 +234,7 @@ def World2d {
 		let newAabb = ShapeAabb(body.pos, copied)
 		self.WakeOverlapping(oldAabb.Expand(0.05))
 		self.WakeOverlapping(newAabb.Expand(0.05))
+		let wasAwake = !self.isStatics[idx] && !self.sleepings[idx]
 		self.shapes.Set(idx, copied)
 		self.poses.Set(idx, body.pos)
 		self.vels.Set(idx, body.vel)
@@ -245,12 +244,18 @@ def World2d {
 		self.frictions.Set(idx, body.friction)
 		self.isStatics.Set(idx, body.isStatic)
 		let asleep = !body.isStatic && body.sleeping
+		let nowAwake = !body.isStatic && !asleep
 		self.sleepings.Set(idx, asleep)
 		self.sleepTimers.Set(idx, if asleep {
 			self.opts.sleepTimeThresholdMs
 		} else {
 			0.0
 		})
+		if wasAwake && !nowAwake {
+			self.awakeDynamicCount -= 1
+		} else if !wasAwake && nowAwake {
+			self.awakeDynamicCount += 1
+		}
 		self.hash.UpdateBody(idx, newAabb)
 		.Ok(.())
 	}
@@ -296,6 +301,7 @@ def World2d {
 		self.isStatics.Clear()
 		self.sleepings.Clear()
 		self.sleepTimers.Clear()
+		self.awakeDynamicCount = 0
 		self.accumulatorMs = 0.0
 		self.contactA.Clear()
 		self.contactB.Clear()
@@ -307,6 +313,10 @@ def World2d {
 		self.tangentImpulses.Clear()
 		self.velocityBias.Clear()
 		self.contactMu.Clear()
+		self.invSumMass.Clear()
+		self.syncStamps.Clear()
+		self.syncStampId = 0
+		self.wakeBuf.Clear()
 		self.hash.Clear()
 	}
 
@@ -336,47 +346,48 @@ def World2d {
 	/// Runs one fixed simulation substep of `dtSec` seconds.
 	fun SimulateFixed(var self, dtSec: F64) {
 		let n = self.entities.Len()
-		if n <= 0 {
-			self.contactA.Clear()
-			self.contactB.Clear()
-			self.contactNx.Clear()
-			self.contactNy.Clear()
-			self.contactPen.Clear()
-			self.pubContacts.Clear()
+		if n <= 0 || self.awakeDynamicCount <= 0 {
+			if self.pubContacts.Len() > 0 {
+				self.contactA.Clear()
+				self.contactB.Clear()
+				self.contactNx.Clear()
+				self.contactNy.Clear()
+				self.contactPen.Clear()
+				self.pubContacts.Clear()
+			}
 			return
 		}
 		// 1. External integration: gravity + linear damping, skip static and sleeping bodies.
-		let gx = self.opts.gravity.x
-		let gy = self.opts.gravity.y
+		let gxDt = self.opts.gravity.x * dtSec
+		let gyDt = self.opts.gravity.y * dtSec
 		let damping = self.opts.linearDamping
-		let dampFactor = if damping > 0.0 {
-			1.0 / (1.0 + damping * dtSec)
-		} else {
-			1.0
-		}
 		let halfDt = 0.5 * dtSec
-		var awakeCount: I64 = 0
 		var i = 0
-		for i < n {
-			if !self.isStatics[i] && !self.sleepings[i] {
-				awakeCount += 1
-				let v0 = self.vels[i]
-				let vx = (v0.x + gx * dtSec) * dampFactor
-				let vy = (v0.y + gy * dtSec) * dampFactor
-				self.vels[i] = vecmath.Vec2.New(vx, vy)
-				let p = self.poses[i]
-				self.poses[i] = vecmath.Vec2.New(p.x + (v0.x + vx) * halfDt, p.y + (v0.y + vy) * halfDt)
+		if damping > 0.0 {
+			let dampFactor = 1.0 / (1.0 + damping * dtSec)
+			for i < n {
+				if !self.isStatics[i] && !self.sleepings[i] {
+					let v0 = self.vels[i]
+					let vx = (v0.x + gxDt) * dampFactor
+					let vy = (v0.y + gyDt) * dampFactor
+					self.vels[i] = vecmath.Vec2.New(vx, vy)
+					let p = self.poses[i]
+					self.poses[i] = vecmath.Vec2.New(p.x + (v0.x + vx) * halfDt, p.y + (v0.y + vy) * halfDt)
+				}
+				i += 1
 			}
-			i += 1
-		}
-		if awakeCount == 0 {
-			self.contactA.Clear()
-			self.contactB.Clear()
-			self.contactNx.Clear()
-			self.contactNy.Clear()
-			self.contactPen.Clear()
-			self.pubContacts.Clear()
-			return
+		} else {
+			for i < n {
+				if !self.isStatics[i] && !self.sleepings[i] {
+					let v0 = self.vels[i]
+					let vx = v0.x + gxDt
+					let vy = v0.y + gyDt
+					self.vels[i] = vecmath.Vec2.New(vx, vy)
+					let p = self.poses[i]
+					self.poses[i] = vecmath.Vec2.New(p.x + (v0.x + vx) * halfDt, p.y + (v0.y + vy) * halfDt)
+				}
+				i += 1
+			}
 		}
 
 		// 2. Broadphase + narrowphase contact generation into parallel arrays.
@@ -400,10 +411,12 @@ def World2d {
 					if !self.isStatics[ia] && self.sleepings[ia] {
 						self.sleepings[ia] = false
 						self.sleepTimers[ia] = 0.0
+						self.awakeDynamicCount += 1
 					}
 					if !self.isStatics[ib] && self.sleepings[ib] {
 						self.sleepings[ib] = false
 						self.sleepTimers[ib] = 0.0
+						self.awakeDynamicCount += 1
 					}
 					self.contactA.Push(ia)
 					self.contactB.Push(ib)
@@ -419,18 +432,13 @@ def World2d {
 		let cn = self.contactA.Len()
 		for self.normalImpulses.Len() < cn {
 			self.normalImpulses.Push(0.0)
-		}
-		for self.tangentImpulses.Len() < cn {
 			self.tangentImpulses.Push(0.0)
-		}
-		for self.velocityBias.Len() < cn {
 			self.velocityBias.Push(0.0)
-		}
-		for self.contactMu.Len() < cn {
 			self.contactMu.Push(0.0)
+			self.invSumMass.Push(0.0)
 		}
 		if cn > 0 {
-			SolveContacts(
+			SolveContactsWithInvMass(
 				self.poses,
 				self.vels,
 				self.invMasses,
@@ -445,19 +453,34 @@ def World2d {
 				self.tangentImpulses,
 				self.velocityBias,
 				self.contactMu,
+				self.invSumMass,
 				self.opts.solverIterations,
 				dtSec,
 			)
-			// Sync spatial hash AABBs/buckets for bodies moved by position correction.
+			// Sync spatial hash AABBs/buckets once per body moved by position correction.
+			self.syncStampId += 1
+			if self.syncStampId >= SYNC_STAMP_RESET_LIMIT {
+				var si = 0
+				for si < n {
+					self.syncStamps[si] = 0
+					si += 1
+				}
+				self.syncStampId = 1
+			}
+			let stamp = self.syncStampId
 			var ui = 0
 			for ui < cn {
-				let ia = self.contactA[ui]
-				if self.invMasses[ia] > 0.0 {
-					self.hash.UpdateBody(ia, ShapeAabb(self.poses[ia], self.shapes[ia]))
-				}
-				let ib = self.contactB[ui]
-				if self.invMasses[ib] > 0.0 {
-					self.hash.UpdateBody(ib, ShapeAabb(self.poses[ib], self.shapes[ib]))
+				if self.contactPen[ui] > PENETRATION_SLOP {
+					let ia = self.contactA[ui]
+					if self.invMasses[ia] > 0.0 && self.syncStamps[ia] != stamp {
+						self.syncStamps[ia] = stamp
+						self.hash.UpdateBody(ia, ShapeAabb(self.poses[ia], self.shapes[ia]))
+					}
+					let ib = self.contactB[ui]
+					if self.invMasses[ib] > 0.0 && self.syncStamps[ib] != stamp {
+						self.syncStamps[ib] = stamp
+						self.hash.UpdateBody(ib, ShapeAabb(self.poses[ib], self.shapes[ib]))
+					}
 				}
 				ui += 1
 			}
@@ -478,6 +501,7 @@ def World2d {
 							self.sleepings[si] = true
 							self.sleepTimers[si] = timeThreshMs
 							self.vels[si] = vecmath.Vec2.Zero()
+							self.awakeDynamicCount -= 1
 						} else {
 							self.sleepTimers[si] = nextTime
 						}

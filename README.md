@@ -7,9 +7,9 @@ Pure-Lin deterministic 2D physics engine: fixed-step stepping, spatial hash broa
 ## Features
 
 - **Deterministic fixed-step stepping**: `World2d.Step(dtMs)` accepts caller-injected milliseconds (no clock, RNG, or global state), accumulates time, and runs at most `maxSubSteps` fixed `fixedDtMs` substeps. Identical initial state and call sequence produce bit-identical state.
-- **O(N) spatial hash broadphase**: a reusable flat open-addressed cell table with reusable bucket lists, cached per-body `CellRange` values across passes, incremental `PushBody`/`UpdateBody`/`SwapRemoveBody` maintenance, and canonical `(minId, maxId)` pair deduplication. Oversized shapes (such as static floors or walls spanning many cells) are routed to a dedicated list instead of exploding the cell table. Never performs an O(N²) full pair scan for regular bodies.
-- **Thread-safe spatial queries (`Raycast` & `QueryAabb`)**: `World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` uses exact analytic `@NoGC` ray kernels for Circle, AABB, and convex CCW Polygon (Cyrus-Beck) over a read-only 2D DDA grid traversal with linear fallback for huge rays. `World2d.QueryAabb(region) -> List[I64]` returns overlapping entity IDs in deterministic ascending order without mutating internal stamp buffers, avoiding `Map` allocation on small queries (with a `Map` fallback at `>=64` hits).
-- **Per-body sleeping & wake propagation**: `Body.sleeping` skips integration and static/sleeping pair checks once a dynamic body stays below `sleepSpeedThreshold` for `sleepTimeThresholdMs` (enabled by default via `PhysicsOptions.allowSleeping`). Waking happens deterministically on collision with an awake body, `RemoveBody`, or `SetBody`. When all dynamic bodies are asleep, `Step` returns immediately without running broadphase or solver.
+- **O(N) spatial hash broadphase**: a reusable flat open-addressed cell table with reusable bucket lists, division-free inverse-cell-size quantization, flat SoA AABB/range storage, incremental `PushBody`/`UpdateBody`/`SwapRemoveBody` maintenance, and O(1) canonical-cell pair deduplication (zero Pass-2 hash lookups and zero stamp writes). Oversized shapes (such as static floors or walls spanning many cells) are routed to a dedicated list instead of exploding the cell table. Never performs an O(N²) full pair scan for regular bodies.
+- **Thread-safe spatial queries (`Raycast`, `QueryAabb` & `QueryAabbInto`)**: `World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` uses exact analytic `@NoGC` ray kernels for Circle, AABB, and convex CCW Polygon (Cyrus-Beck) over a read-only 2D DDA grid traversal with precomputed ray reciprocals and linear fallback for huge rays. `World2d.QueryAabb(region) -> List[I64]` and zero-allocation `World2d.QueryAabbInto(region, out)` return overlapping entity IDs in deterministic ascending order using O(1) canonical-cell deduplication (zero `Map` allocation, zero mutation of internal buffers, race-free under `--race`).
+- **Per-body sleeping & wake propagation**: `Body.sleeping` skips integration and static/sleeping pair checks once a dynamic body stays below `sleepSpeedThreshold` for `sleepTimeThresholdMs` (enabled by default via `PhysicsOptions.allowSleeping`). Waking happens deterministically on collision with an awake body, `RemoveBody`, or `SetBody`. An incrementally maintained awake-dynamic counter lets `Step` return in O(1) when all dynamic bodies are asleep.
 - **Exact convex narrowphase (`@NoGC`)**: Circle–Circle, AABB–AABB, Circle–AABB (including center-inside-box face resolution), Circle–Convex-Polygon (closest boundary point and containment), and Convex–Convex SAT (Polygon/Polygon, AABB/Polygon). Every contact normal is finite, unit length, and points from body A to body B; coincident centers use the deterministic fallback normal `(1, 0)` and never divide by zero.
 - **Sequential Impulse solver (`@NoGC`)**: accumulated normal impulses, clamped Coulomb friction impulses, restitution with a velocity threshold, linear damping, and Baumgarte positional correction with penetration slop and a dt-scaled factor. All solver buffers are caller-owned and reused.
 - **Strict validation and structured errors**: `PhysicsErrorKind { DuplicateBody, InvalidBody, InvalidConfig, LimitExceeded }`; validates finite positions/velocities, positive extents, dynamic mass, restitution/friction ranges, sleep thresholds, strictly convex CCW polygons within `maxPolygonVerts`, and `maxBodies` limits.
@@ -20,10 +20,10 @@ Pure-Lin deterministic 2D physics engine: fixed-step stepping, spatial hash broa
 ```toml
 [dependencies]
 "lin-community/vecmath" = ">=0.1.5"
-"lin-community/physics2d" = "0.1.4"
+"lin-community/physics2d" = "0.1.5"
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.22.0-rc.1`.
 
 ```bash
 lin fetch .
@@ -114,7 +114,7 @@ pub fun Main() -> I64 {
 ## API overview
 
 - Types: `PhysicsLimits`, `PhysicsOptions` (with `allowSleeping`, `sleepSpeedThreshold`, `sleepTimeThresholdMs`), `Shape` (`Circle`, `Aabb`, `Polygon`), `Body` (with `sleeping`), `Contact`, `Collision`, `BroadphasePair`, `Raycast2dHit`, `PhysicsErrorKind`, `PhysicsError`.
-- World: `World2d.New(opts)`, `AddBody(body)`, `RemoveBody(entity) -> Bool`, `Body(entity) -> ?Body`, `SetBody(body)`, `Step(dtMs)`, `Raycast(origin, dir, maxDist) -> ?Raycast2dHit`, `QueryAabb(region) -> List[I64]`, `BodyCount()`, `ContactCount()`, `Contacts()`, `AccumulatorMs()`, `Clear()`.
+- World: `World2d.New(opts)`, `AddBody(body)`, `RemoveBody(entity) -> Bool`, `Body(entity) -> ?Body`, `SetBody(body)`, `Step(dtMs)`, `Raycast(origin, dir, maxDist) -> ?Raycast2dHit`, `QueryAabb(region) -> List[I64]`, `QueryAabbInto(region, out)`, `BodyCount()`, `ContactCount()`, `Contacts()`, `AccumulatorMs()`, `Clear()`.
 - Broadphase: `SpatialHash.New(cellSize)`, `FindPairs(bodies)`, `FindPairsPacked(poses, shapes)`, `PushBody(aabb)`, `UpdateBody(idx, aabb)`, `SwapRemoveBody(idx)`, `QueryAabbPacked(region)`, `Pairs()`, `PairCount()`, `OversizedCount()`, `TouchedCellCount()`, `Clear()`.
 - Narrowphase: `Collide(pa, sa, pb, sb) -> Collision`, `ShapeAabb(pos, shape) -> Aabb2`.
 - Solver: `SolveContacts(poses, vels, invMasses, restitutions, frictions, contactA, contactB, contactNx, contactNy, contactPen, normalImpulses, tangentImpulses, velocityBias, contactMu, iterations, dt)`.
@@ -123,25 +123,24 @@ Material mixing is deterministic: contact restitution uses `max(eA, eB)` and fri
 
 ## Performance Baselines
 
-Historical baseline measured idle and serially with isolated Lin `0.21.3` on `aarch64-macos` (`LIN_HOME=lin/.lin/toolchains/0.21.3`), comparing `0.1.2` (Before) vs `0.1.3` (After), prior to the `0.1.4` small-query `Map`-free fast path:
+Measured serially on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-rc.1` (`--opt speed`), comparing `0.1.4` (Before) vs `0.1.5` (After, 100% safe / zero `unsafe`):
 
 ```bash
-$LIN bench . --samples 5 --time 200ms
+$LIN bench . --opt speed --samples 5 --time 300ms
 ```
 
-| Benchmark | Before Median | After Median | Delta | B/op | allocs/op | Notes |
+| Benchmark | 0.1.4 Median | 0.1.5 Median | Speedup | B/op | allocs/op | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `BenchStep500Bodies` | 648.1 µs | 678.5 µs | +4.7% | 440 B → 496 B | 0 → 0 | 500 mixed Circle/AABB bodies in a static arena, one `Step(16.6667)` |
-| `BenchStep500BodiesSleeping` *(new)* | — | 581.9 ns | 1,166× vs awake | 0 B | 0 | 500 settled sleeping bodies, one `Step(16.6667)` (all-sleeping early-out) |
-| `BenchBroadphase1000Bodies` | 523.1 µs | 320.9 µs | -38.7% (1.63×) | 0 B | 0 | 1,000 mixed bodies, `cellSize = 4.0`, reused spatial hash with cached `CellRange` |
-| `BenchOverlapPolygonSat` | 7.2 µs | 6.1 µs | -15.3% (1.18×) | 0 B | 0 | 6-gon vs 8-gon convex SAT overlap |
-| `BenchSolver200Contacts` | 49.2 µs | 39.4 µs | -19.9% (1.25×) | 0 B | 0 | 200 contacts × 6 sequential impulse iterations + position correction |
-| `BenchRaycastWorld1000` *(new)* | — | 46.1 µs | new | 0 B | 0 | 64 raycasts in a 1,000-body world (read-only 2D DDA) |
-| `BenchQueryAabbWorld1000` *(new)* | — | 1.1 ms | new | 87.4 KB | 1019 | 64 local AABB queries in a 1,000-body world (thread-safe read-only `Map` dedup) |
+| `BenchStep500Bodies` | 386.1 µs | 337.4 µs | 1.14× | 261 B | 0 | 500 mixed Circle/AABB bodies in a static arena, one `Step(16.6667)` |
+| `BenchStep500BodiesSleeping` | 1.7 µs | 41.6 ns | 40.9× | 0 B | 0 | 500 settled sleeping bodies, O(1) awake-counter early-out |
+| `BenchBroadphase1000Bodies` | 164.5 µs | 87.8 µs | 1.87× | 0 B | 0 | 1,000 mixed bodies, `cellSize = 4.0`, canonical-cell Pass 2 + division-free quantization |
+| `BenchOverlapPolygonSat` | 3.2 µs | 714.9 ns | 4.48× | 0 B | 0 | 6-gon vs 8-gon convex SAT (specialized local-vertex SAT + lazy `Sqrt`; `clang -O3` C ref: `73.9 ns`) |
+| `BenchSolver200Contacts` | 28.8 µs | 17.2 µs | 1.67× | 0 B | 0 | 200 contacts × 6 sequential impulse iterations (split LICM-friendly phases + exact zero-change convergence early-out) |
+| `BenchRaycastWorld1000` | 28.8 µs | 28.4 µs | 1.01× | 0 B | 0 | 64 raycasts in a 1,000-body world (read-only 2D DDA + precomputed reciprocals) |
+| `BenchQueryAabbWorld1000` | 111.1 µs | 53.5 µs | 2.08× | 36.8 KB → 13.7 KB | 513 → 139 | 64 local AABB queries in a 1,000-body world (O(1) canonical-cell dedup + in-place entity map) |
+| `BenchQueryAabbIntoWorld1000` *(new)* | — | 35.4 µs | 3.14× vs 0.1.4 | 0 B | 0 | 64 local AABB queries reusing a caller-owned `List[I64]` buffer via `World2d.QueryAabbInto` |
 
-All seven benchmarks consume results through `b.Keep(...)` without caching fixed answers or bypassing validation.
-
-Note: In the historical `0.1.3` baseline, `BenchQueryAabbWorld1000` allocated `87.4 KB` / `1019 allocs/op` across 64 multi-cell queries because `QueryAabbReadOnly` used a per-call local `seen: Map[I64, Bool]` instead of mutating `SpatialHash.stamps`, keeping concurrent `World2d.QueryAabb` calls race-free under `--race`. Subsequent updates avoid `Map` allocation on small read-only AABB queries (falling back to `Map` at `>=64` hits); callers seeking zero-alloc single-threaded queries can use `SpatialHash.QueryAabbPacked`.
+All eight benchmarks consume results through `b.Keep(...)` without caching fixed answers or bypassing validation.
 
 ## Testing
 

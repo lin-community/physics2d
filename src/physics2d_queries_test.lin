@@ -788,3 +788,163 @@ fun TestPile1000BodiesSleepAndDeterminism(t: ^testing.Test) {
 	}
 	t.Assert(!QBodyOf(t, w1, 500).sleeping, "impact wakes sleeping pile body")
 }
+
+@Test
+fun TestQueryAabbIntoParityAndReuse(t: ^testing.Test) {
+	let opts = PhysicsOptions{ cellSize: 3.0 }
+	let w = QMustWorld(t, opts)
+	// Include oversized body and multi-cell bodies to exercise canonical-cell dedup.
+	QMustAdd(t, w, Body{
+		entity: 900
+		pos: vecmath.Vec2.New(0.0, -5.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Aabb{ halfX: 500.0; halfY: 1.0 }
+		mass: 0.0
+		isStatic: true
+	})
+	var rng = QLcg.New(20261230u64)
+	var i = 0
+	for i < 150 {
+		let x = rng.NextRange(-25.0, 25.0)
+		let y = rng.NextRange(-10.0, 25.0)
+		let shape: Shape = if i % 3 == 0 {
+			.Circle{ radius: rng.NextRange(0.5, 4.5) }
+		} else if i % 3 == 1 {
+			.Aabb{ halfX: rng.NextRange(0.5, 4.5); halfY: rng.NextRange(0.5, 4.5) }
+		} else {
+			.Polygon{ verts: QRegularVerts(5, rng.NextRange(0.5, 3.5)) }
+		}
+		QMustAdd(t, w, Body{
+			entity: (i + 1) as I64
+			pos: vecmath.Vec2.New(x, y)
+			vel: vecmath.Vec2.Zero()
+			shape: shape
+			mass: 1.0
+		})
+		i += 1
+	}
+
+	let reusable: List[I64] = [999999, 888888]
+	var q = 0
+	for q < 80 {
+		let cx = rng.NextRange(-20.0, 20.0)
+		let cy = rng.NextRange(-8.0, 20.0)
+		let hx = rng.NextRange(0.5, 12.0)
+		let hy = rng.NextRange(0.5, 12.0)
+		let region = vecmath.Aabb2.FromCenterHalfExtents(vecmath.Vec2.New(cx, cy), vecmath.Vec2.New(hx, hy))
+		let expected = w.QueryAabb(region)
+		w.QueryAabbInto(region, reusable)
+		t.Equal(reusable.Len(), expected.Len(), "QueryAabbInto length matches QueryAabb")
+		var k = 0
+		for k < expected.Len() {
+			t.Equal(reusable[k], expected[k], "QueryAabbInto element matches QueryAabb")
+			k += 1
+		}
+		q += 1
+	}
+	// Invalid/inverted AABB clears output cleanly.
+	w.QueryAabbInto(vecmath.Aabb2{ min: vecmath.Vec2.New(5.0, 5.0); max: vecmath.Vec2.New(1.0, 1.0) }, reusable)
+	t.Equal(reusable.Len(), 0, "inverted region clears reusable buffer")
+}
+
+@Test
+fun TestAwakeCountTransitionsAndSatSymmetry(t: ^testing.Test) {
+	// Verify awakeDynamicCount stays exact across AddBody, SetBody, RemoveBody, sleep, and wake.
+	let opts = PhysicsOptions{
+		gravity: vecmath.Vec2.New(0.0, -9.81)
+		fixedDtMs: 16.6667
+		allowSleeping: true
+		sleepSpeedThreshold: 0.1
+		sleepTimeThresholdMs: 50.0
+	}
+	let w = QMustWorld(t, opts)
+	QMustAdd(t, w, Body{
+		entity: 1
+		pos: vecmath.Vec2.New(0.0, 0.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+		sleeping: true
+	})
+	// All sleeping -> Step must not integrate body 1.
+	QMustStep(t, w, 16.6667)
+	QAssertNear(t, QBodyOf(t, w, 1).pos.y, 0.0, 1e-12, "sleeping body skips integration")
+
+	// Wake via SetBody -> Step integrates body 1 downward.
+	QMustSet(t, w, Body{
+		entity: 1
+		pos: vecmath.Vec2.New(0.0, 0.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+		sleeping: false
+	})
+	QMustStep(t, w, 16.6667)
+	t.Assert(QBodyOf(t, w, 1).pos.y < 0.0, "woken body falls under gravity")
+
+	// Put back to sleep via SetBody, add awake body 2, then remove awake body 2.
+	let yAfter = QBodyOf(t, w, 1).pos.y
+	QMustSet(t, w, Body{
+		entity: 1
+		pos: vecmath.Vec2.New(0.0, yAfter)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+		sleeping: true
+	})
+	QMustAdd(t, w, Body{
+		entity: 2
+		pos: vecmath.Vec2.New(10.0, 10.0)
+		vel: vecmath.Vec2.Zero()
+		shape: .Circle{ radius: 0.5 }
+		mass: 1.0
+	})
+	t.Assert(w.RemoveBody(2), "remove awake body 2")
+	QMustStep(t, w, 16.6667)
+	QAssertNear(t, QBodyOf(t, w, 1).pos.y, yAfter, 1e-12, "removing last awake body restores all-sleeping fast path")
+
+	// Verify Aabb/Polygon SAT symmetry and coincident-center fallback.
+	let hex: Shape = .Polygon{ verts: QRegularVerts(6, 1.0) }
+	let oct: Shape = .Polygon{ verts: QRegularVerts(8, 0.9) }
+	let boxShape: Shape = .Aabb{ halfX: 0.8; halfY: 0.6 }
+	let pA = vecmath.Vec2.New(0.0, 0.0)
+	let pB = vecmath.Vec2.New(0.4, 0.25)
+
+	let ab = Collide(pA, boxShape, pB, hex)
+	let ba = Collide(pB, hex, pA, boxShape)
+	t.Assert(ab.hit && ba.hit, "Aabb/Poly overlap hits in both orders")
+	QAssertNear(t, ab.penetration, ba.penetration, 1e-12, "Aabb/Poly penetration symmetric")
+	QAssertNear(t, ab.normal.x, -ba.normal.x, 1e-12, "Aabb/Poly normal.x antisymmetric")
+	QAssertNear(t, ab.normal.y, -ba.normal.y, 1e-12, "Aabb/Poly normal.y antisymmetric")
+
+	let pp1 = Collide(pA, hex, pB, oct)
+	let pp2 = Collide(pB, oct, pA, hex)
+	t.Assert(pp1.hit && pp2.hit, "Poly/Poly overlap hits in both orders")
+	QAssertNear(t, pp1.penetration, pp2.penetration, 1e-12, "Poly/Poly penetration symmetric")
+	QAssertNear(t, pp1.normal.x, -pp2.normal.x, 1e-12, "Poly/Poly normal.x antisymmetric")
+	QAssertNear(t, pp1.normal.y, -pp2.normal.y, 1e-12, "Poly/Poly normal.y antisymmetric")
+
+	// Coincident centers (exact centroid (0, 0)) use deterministic fallback (1, 0) in both directions.
+	let symQuad: Shape = .Polygon{
+		verts: [
+			vecmath.Vec2.New(-1.0, -1.0), vecmath.Vec2.New(1.0, -1.0), vecmath.Vec2.New(1.0, 1.0),
+			vecmath.Vec2.New(-1.0, 1.0),
+		]
+	}
+	let symDiamond: Shape = .Polygon{
+		verts: [
+			vecmath.Vec2.New(0.0, -1.2), vecmath.Vec2.New(1.2, 0.0), vecmath.Vec2.New(0.0, 1.2),
+			vecmath.Vec2.New(-1.2, 0.0),
+		]
+	}
+	let coin1 = Collide(pA, boxShape, pA, symQuad)
+	let coin2 = Collide(pA, symQuad, pA, boxShape)
+	let coin3 = Collide(pA, symQuad, pA, symDiamond)
+	t.Assert(coin1.hit && coin2.hit && coin3.hit, "coincident shapes collide")
+	QAssertNear(t, coin1.normal.x, 1.0, 1e-12, "coincident Aabb/Poly fallback x")
+	QAssertNear(t, coin1.normal.y, 0.0, 1e-12, "coincident Aabb/Poly fallback y")
+	QAssertNear(t, coin2.normal.x, 1.0, 1e-12, "coincident Poly/Aabb fallback x")
+	QAssertNear(t, coin2.normal.y, 0.0, 1e-12, "coincident Poly/Aabb fallback y")
+	QAssertNear(t, coin3.normal.x, 1.0, 1e-12, "coincident Poly/Poly fallback x")
+	QAssertNear(t, coin3.normal.y, 0.0, 1e-12, "coincident Poly/Poly fallback y")
+}

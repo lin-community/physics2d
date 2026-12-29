@@ -42,67 +42,65 @@ fun IsFiniteAabb(bb: vecmath.Aabb2) -> Bool {
 		math.IsFinite(bb.max.y) && bb.min.x <= bb.max.x && bb.min.y <= bb.max.y
 }
 
-/// Fast slab test returning `true` if ray `(origin, unitDir)` intersects `bb` within `[0, maxDist]`.
+/// Fast division-free slab test using precomputed ray direction reciprocals.
 @NoGC
-fun RayIntersectsAabb(origin: vecmath.Vec2, unitDir: vecmath.Vec2, maxDist: F64, bb: vecmath.Aabb2) -> Bool {
+fun RayIntersectsAabbInv(
+	ox: F64,
+	oy: F64,
+	hasInvX: Bool,
+	invX: F64,
+	hasInvY: Bool,
+	invY: F64,
+	maxDist: F64,
+	minX: F64,
+	maxX: F64,
+	minY: F64,
+	maxY: F64,
+) -> Bool {
 	var tMin = 0.0
 	var tMax = maxDist
-	if unitDir.x == 0.0 {
-		if origin.x < bb.min.x || origin.x > bb.max.x {
+	if !hasInvX {
+		if ox < minX || ox > maxX {
 			return false
 		}
 	} else {
-		let invX = 1.0 / unitDir.x
-		if !math.IsFinite(invX) {
-			if origin.x < bb.min.x || origin.x > bb.max.x {
-				return false
-			}
-		} else {
-			var t1 = (bb.min.x - origin.x) * invX
-			var t2 = (bb.max.x - origin.x) * invX
-			if t1 > t2 {
-				let tmp = t1
-				t1 = t2
-				t2 = tmp
-			}
-			if t1 > tMin {
-				tMin = t1
-			}
-			if t2 < tMax {
-				tMax = t2
-			}
-			if tMin > tMax {
-				return false
-			}
+		var t1 = (minX - ox) * invX
+		var t2 = (maxX - ox) * invX
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return false
 		}
 	}
-	if unitDir.y == 0.0 {
-		if origin.y < bb.min.y || origin.y > bb.max.y {
+	if !hasInvY {
+		if oy < minY || oy > maxY {
 			return false
 		}
 	} else {
-		let invY = 1.0 / unitDir.y
-		if !math.IsFinite(invY) {
-			if origin.y < bb.min.y || origin.y > bb.max.y {
-				return false
-			}
-		} else {
-			var t1 = (bb.min.y - origin.y) * invY
-			var t2 = (bb.max.y - origin.y) * invY
-			if t1 > t2 {
-				let tmp = t1
-				t1 = t2
-				t2 = tmp
-			}
-			if t1 > tMin {
-				tMin = t1
-			}
-			if t2 < tMax {
-				tMax = t2
-			}
-			if tMin > tMax {
-				return false
-			}
+		var t1 = (minY - oy) * invY
+		var t2 = (maxY - oy) * invY
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return false
 		}
 	}
 	tMin <= tMax && tMax >= 0.0 && tMin <= maxDist
@@ -158,24 +156,39 @@ fun RaycastCircle(
 	let py = origin.y + unitDir.y * t
 	let nxRaw = px - center.x
 	let nyRaw = py - center.y
-	var n = vecmath.Vec2.New(nxRaw, nyRaw).Normalize()
-	if !math.IsFinite(n.x) || !math.IsFinite(n.y) || (n.x == 0.0 && n.y == 0.0) {
-		n = vecmath.Vec2.New(-unitDir.x, -unitDir.y)
-	} else if n.x * unitDir.x + n.y * unitDir.y > 0.0 {
-		n = vecmath.Vec2.New(-n.x, -n.y)
+	let nLenSq = nxRaw * nxRaw + nyRaw * nyRaw
+	var nx = -unitDir.x
+	var ny = -unitDir.y
+	if nLenSq > 0.0 {
+		let invN = 1.0 / math.Sqrt(nLenSq)
+		let candX = nxRaw * invN
+		let candY = nyRaw * invN
+		if math.IsFinite(candX) && math.IsFinite(candY) && (candX != 0.0 || candY != 0.0) {
+			if candX * unitDir.x + candY * unitDir.y > 0.0 {
+				nx = -candX
+				ny = -candY
+			} else {
+				nx = candX
+				ny = candY
+			}
+		}
 	}
 	RayShapeHit{
 		hit: true
 		point: vecmath.Vec2.New(px, py)
-		normal: n
+		normal: vecmath.Vec2.New(nx, ny)
 		distance: t
 	}
 }
 
 @NoGC
-fun RaycastAabb(
+fun RaycastAabbInv(
 	origin: vecmath.Vec2,
 	unitDir: vecmath.Vec2,
+	hasInvX: Bool,
+	invX: F64,
+	hasInvY: Bool,
+	invY: F64,
 	maxDist: F64,
 	center: vecmath.Vec2,
 	halfX: F64,
@@ -197,70 +210,56 @@ fun RaycastAabb(
 	var tMax = maxDist
 	var hitNx = -unitDir.x
 	var hitNy = -unitDir.y
-	if unitDir.x == 0.0 {
+	if !hasInvX {
 		if origin.x < minX || origin.x > maxX {
 			return NoRayHit()
 		}
 	} else {
-		let invX = 1.0 / unitDir.x
-		if !math.IsFinite(invX) {
-			if origin.x < minX || origin.x > maxX {
-				return NoRayHit()
-			}
-		} else {
-			var t1 = (minX - origin.x) * invX
-			var t2 = (maxX - origin.x) * invX
-			var nx = -1.0
-			if t1 > t2 {
-				let tmp = t1
-				t1 = t2
-				t2 = tmp
-				nx = 1.0
-			}
-			if t1 > tMin {
-				tMin = t1
-				hitNx = nx
-				hitNy = 0.0
-			}
-			if t2 < tMax {
-				tMax = t2
-			}
-			if tMin > tMax {
-				return NoRayHit()
-			}
+		var t1 = (minX - origin.x) * invX
+		var t2 = (maxX - origin.x) * invX
+		var nx = -1.0
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+			nx = 1.0
+		}
+		if t1 > tMin {
+			tMin = t1
+			hitNx = nx
+			hitNy = 0.0
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return NoRayHit()
 		}
 	}
-	if unitDir.y == 0.0 {
+	if !hasInvY {
 		if origin.y < minY || origin.y > maxY {
 			return NoRayHit()
 		}
 	} else {
-		let invY = 1.0 / unitDir.y
-		if !math.IsFinite(invY) {
-			if origin.y < minY || origin.y > maxY {
-				return NoRayHit()
-			}
-		} else {
-			var t1 = (minY - origin.y) * invY
-			var t2 = (maxY - origin.y) * invY
-			var ny = -1.0
-			if t1 > t2 {
-				let tmp = t1
-				t1 = t2
-				t2 = tmp
-				ny = 1.0
-			}
-			if t1 > tMin {
-				tMin = t1
-				hitNx = 0.0
-				hitNy = ny
-			}
-			if t2 < tMax {
-				tMax = t2
-			}
-			if tMin > tMax {
-				return NoRayHit()
-			}
+		var t1 = (minY - origin.y) * invY
+		var t2 = (maxY - origin.y) * invY
+		var ny = -1.0
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+			ny = 1.0
+		}
+		if t1 > tMin {
+			tMin = t1
+			hitNx = 0.0
+			hitNy = ny
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return NoRayHit()
 		}
 	}
 	if !math.IsFinite(tMin) || tMin < 0.0 || tMin > maxDist {
@@ -288,26 +287,27 @@ fun RaycastPolygon(
 	if n < 3 {
 		return NoRayHit()
 	}
+	let localOx = origin.x - pos.x
+	let localOy = origin.y - pos.y
 	var tEnter = 0.0
 	var tExit = maxDist
-	var enterNx = -unitDir.x
-	var enterNy = -unitDir.y
+	var enterEx = 0.0
+	var enterEy = 0.0
+	var hitEdge = false
+	var a = verts[0]
 	var i = 0
 	for i < n {
-		let a = verts[i]
 		let next = if i + 1 < n { i + 1 } else { 0 }
 		let b = verts[next]
-		let v0x = pos.x + a.x
-		let v0y = pos.y + a.y
 		let ex = b.x - a.x
 		let ey = b.y - a.y
 		let lenSq = ex * ex + ey * ey
 		if lenSq > 0.0 {
-			let invLen = 1.0 / math.Sqrt(lenSq)
-			// Outward unit normal of CCW edge (a -> b).
-			let nx = ey * invLen
-			let ny = -ex * invLen
-			let num = (v0x - origin.x) * nx + (v0y - origin.y) * ny
+			// Unnormalized outward normal of CCW edge (a -> b): (ey, -ex).
+			// The scale factor cancels in num / denom and preserves signs!
+			let nx = ey
+			let ny = -ex
+			let num = (a.x - localOx) * nx + (a.y - localOy) * ny
 			let denom = unitDir.x * nx + unitDir.y * ny
 			if denom == 0.0 {
 				if num < 0.0 {
@@ -322,8 +322,9 @@ fun RaycastPolygon(
 				} else if denom < 0.0 {
 					if t > tEnter {
 						tEnter = t
-						enterNx = nx
-						enterNy = ny
+						enterEx = ex
+						enterEy = ey
+						hitEdge = true
 					}
 				} else {
 					if t < tExit {
@@ -335,10 +336,18 @@ fun RaycastPolygon(
 				}
 			}
 		}
+		a = b
 		i += 1
 	}
 	if !math.IsFinite(tEnter) || tEnter < 0.0 || tEnter > maxDist {
 		return NoRayHit()
+	}
+	var enterNx = -unitDir.x
+	var enterNy = -unitDir.y
+	if hitEdge {
+		let invLen = 1.0 / math.Sqrt(enterEx * enterEx + enterEy * enterEy)
+		enterNx = enterEy * invLen
+		enterNy = -enterEx * invLen
 	}
 	let px = origin.x + unitDir.x * tEnter
 	let py = origin.y + unitDir.y * tEnter
@@ -351,6 +360,36 @@ fun RaycastPolygon(
 }
 
 @NoGC
+fun RaycastShapeInv(
+	origin: vecmath.Vec2,
+	unitDir: vecmath.Vec2,
+	hasInvX: Bool,
+	invX: F64,
+	hasInvY: Bool,
+	invY: F64,
+	maxDist: F64,
+	pos: vecmath.Vec2,
+	shape: Shape,
+) -> RayShapeHit {
+	match shape {
+		.Circle{ radius } => RaycastCircle(origin, unitDir, maxDist, pos, radius)
+		.Aabb{ halfX; halfY } => RaycastAabbInv(
+			origin,
+			unitDir,
+			hasInvX,
+			invX,
+			hasInvY,
+			invY,
+			maxDist,
+			pos,
+			halfX,
+			halfY,
+		)
+		.Polygon{ verts } => RaycastPolygon(origin, unitDir, maxDist, pos, verts)
+	}
+}
+
+@NoGC
 fun RaycastShape(
 	origin: vecmath.Vec2,
 	unitDir: vecmath.Vec2,
@@ -358,11 +397,25 @@ fun RaycastShape(
 	pos: vecmath.Vec2,
 	shape: Shape,
 ) -> RayShapeHit {
-	match shape {
-		.Circle{ radius } => RaycastCircle(origin, unitDir, maxDist, pos, radius)
-		.Aabb{ halfX; halfY } => RaycastAabb(origin, unitDir, maxDist, pos, halfX, halfY)
-		.Polygon{ verts } => RaycastPolygon(origin, unitDir, maxDist, pos, verts)
+	var hasInvX = false
+	var invX = 0.0
+	if unitDir.x != 0.0 {
+		let cand = 1.0 / unitDir.x
+		if math.IsFinite(cand) {
+			hasInvX = true
+			invX = cand
+		}
 	}
+	var hasInvY = false
+	var invY = 0.0
+	if unitDir.y != 0.0 {
+		let cand = 1.0 / unitDir.y
+		if math.IsFinite(cand) {
+			hasInvY = true
+			invY = cand
+		}
+	}
+	RaycastShapeInv(origin, unitDir, hasInvX, invX, hasInvY, invY, maxDist, pos, shape)
 }
 
 /// In-place ascending heapsort (`O(K log K)` worst-case, zero heap allocations).

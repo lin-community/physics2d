@@ -14,6 +14,211 @@ const RESTITUTION_VELOCITY_THRESHOLD: F64 = 0.5
 const PENETRATION_SLOP: F64 = 0.005
 const BAUMGARTE_RATE: F64 = 48.0
 
+@NoGC
+fun SanitizeNormal(
+	ci: I64,
+	nxIn: F64,
+	nyIn: F64,
+	lenSq: F64,
+	contactNx: List[F64],
+	contactNy: List[F64],
+) -> vecmath.Vec2 {
+	if !math.IsFinite(lenSq) || !(lenSq > 0.0) {
+		contactNx[ci] = 1.0
+		contactNy[ci] = 0.0
+		return vecmath.Vec2.New(1.0, 0.0)
+	}
+	let inv = 1.0 / math.Sqrt(lenSq)
+	let nx = nxIn * inv
+	let ny = nyIn * inv
+	contactNx[ci] = nx
+	contactNy[ci] = ny
+	vecmath.Vec2.New(nx, ny)
+}
+
+@NoGC
+fun SolvePhase0(
+	vels: List[vecmath.Vec2],
+	invMasses: List[F64],
+	restitutions: List[F64],
+	frictions: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	normalImpulses: List[F64],
+	tangentImpulses: List[F64],
+	velocityBias: List[F64],
+	contactMu: List[F64],
+	count: I64,
+) {
+	var ci = 0
+	for ci < count {
+		let ia = contactA[ci]
+		let ib = contactB[ci]
+		var nx = contactNx[ci]
+		var ny = contactNy[ci]
+		let lenSq = nx * nx + ny * ny
+		let diff = lenSq - 1.0
+		if !(diff >= -1e-12 && diff <= 1e-12) {
+			let n = SanitizeNormal(ci, nx, ny, lenSq, contactNx, contactNy)
+			nx = n.x
+			ny = n.y
+		}
+		normalImpulses[ci] = 0.0
+		tangentImpulses[ci] = 0.0
+		let invA = invMasses[ia]
+		let invB = invMasses[ib]
+		var bias = 0.0
+		if invA + invB > 0.0 {
+			let va = vels[ia]
+			let vb = vels[ib]
+			let vn = (vb.x - va.x) * nx + (vb.y - va.y) * ny
+			if vn < -RESTITUTION_VELOCITY_THRESHOLD {
+				let ra = restitutions[ia]
+				let rb = restitutions[ib]
+				let e = if ra > rb { ra } else { rb }
+				bias = -e * vn
+			}
+		}
+		velocityBias[ci] = bias
+		let fa = frictions[ia]
+		let fb = frictions[ib]
+		contactMu[ci] = if fa == fb { fa } else { math.Sqrt(fa * fb) }
+		ci += 1
+	}
+}
+
+@NoGC
+fun SolvePhase1(
+	vels: List[vecmath.Vec2],
+	invMasses: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	normalImpulses: List[F64],
+	tangentImpulses: List[F64],
+	velocityBias: List[F64],
+	contactMu: List[F64],
+	count: I64,
+	iterations: I64,
+) {
+	// Single-exit loop condition keeps LICM hoisting of list headers active
+	// while stopping early once an entire sweep applies zero impulses.
+	var iter = 0
+	var active = true
+	for iter < iterations && active {
+		active = false
+		var ci = 0
+		for ci < count {
+			let ia = contactA[ci]
+			let ib = contactB[ci]
+			let invA = invMasses[ia]
+			let invB = invMasses[ib]
+			let sumInv = invA + invB
+			if sumInv > 0.0 {
+				let invSum = 1.0 / sumInv
+				let nx = contactNx[ci]
+				let ny = contactNy[ci]
+				let va = vels[ia]
+				let vb = vels[ib]
+				var vax = va.x
+				var vay = va.y
+				var vbx = vb.x
+				var vby = vb.y
+
+				let vn = (vbx - vax) * nx + (vby - vay) * ny
+				let deltaN = -(vn - velocityBias[ci]) * invSum
+				let oldN = normalImpulses[ci]
+				var newN = oldN + deltaN
+				if newN < 0.0 {
+					newN = 0.0
+				}
+				let applyN = newN - oldN
+				normalImpulses[ci] = newN
+				if applyN != 0.0 {
+					let ix = nx * applyN
+					let iy = ny * applyN
+					vax -= ix * invA
+					vay -= iy * invA
+					vbx += ix * invB
+					vby += iy * invB
+				}
+
+				let vt = (vby - vay) * nx - (vbx - vax) * ny
+				let deltaT = -vt * invSum
+				let oldT = tangentImpulses[ci]
+				let maxFriction = contactMu[ci] * newN
+				var newT = oldT + deltaT
+				if newT > maxFriction {
+					newT = maxFriction
+				}
+				if newT < -maxFriction {
+					newT = -maxFriction
+				}
+				let applyT = newT - oldT
+				tangentImpulses[ci] = newT
+				if applyT != 0.0 {
+					let jx = -ny * applyT
+					let jy = nx * applyT
+					vax -= jx * invA
+					vay -= jy * invA
+					vbx += jx * invB
+					vby += jy * invB
+				}
+
+				if applyN != 0.0 || applyT != 0.0 {
+					active = true
+					vels[ia] = vecmath.Vec2.New(vax, vay)
+					vels[ib] = vecmath.Vec2.New(vbx, vby)
+				}
+			}
+			ci += 1
+		}
+		iter += 1
+	}
+}
+
+@NoGC
+fun SolvePhase2(
+	poses: List[vecmath.Vec2],
+	invMasses: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	contactPen: List[F64],
+	count: I64,
+	beta: F64,
+) {
+	var ci = 0
+	for ci < count {
+		let depth = contactPen[ci] - PENETRATION_SLOP
+		if depth > 0.0 {
+			let ia = contactA[ci]
+			let ib = contactB[ci]
+			let invA = invMasses[ia]
+			let invB = invMasses[ib]
+			let sumInv = invA + invB
+			if sumInv > 0.0 {
+				let nx = contactNx[ci]
+				let ny = contactNy[ci]
+				let corr = depth * beta / sumInv
+				if invA > 0.0 {
+					let pa = poses[ia]
+					poses[ia] = vecmath.Vec2.New(pa.x - nx * corr * invA, pa.y - ny * corr * invA)
+				}
+				if invB > 0.0 {
+					let pb = poses[ib]
+					poses[ib] = vecmath.Vec2.New(pb.x + nx * corr * invB, pb.y + ny * corr * invB)
+				}
+			}
+		}
+		ci += 1
+	}
+}
+
 /// Solves `count` contacts stored in parallel arrays against dense body state.
 ///
 /// `normalImpulses`, `tangentImpulses`, `velocityBias`, and `contactMu` must each
@@ -44,8 +249,58 @@ pub fun SolveContacts(
 	if count <= 0 || iterations <= 0 {
 		return
 	}
+	SolvePhase0(
+		vels,
+		invMasses,
+		restitutions,
+		frictions,
+		contactA,
+		contactB,
+		contactNx,
+		contactNy,
+		normalImpulses,
+		tangentImpulses,
+		velocityBias,
+		contactMu,
+		count,
+	)
+	SolvePhase1(
+		vels,
+		invMasses,
+		contactA,
+		contactB,
+		contactNx,
+		contactNy,
+		normalImpulses,
+		tangentImpulses,
+		velocityBias,
+		contactMu,
+		count,
+		iterations,
+	)
+	let beta = math.Min(1.0, BAUMGARTE_RATE * dt)
+	if beta > 0.0 {
+		SolvePhase2(poses, invMasses, contactA, contactB, contactNx, contactNy, contactPen, count, beta)
+	}
+}
 
-	// Phase 0: reset accumulators, sanitize normals once, precompute restitution bias and mu.
+@NoGC
+fun SolvePhase0Inv(
+	vels: List[vecmath.Vec2],
+	invMasses: List[F64],
+	restitutions: List[F64],
+	frictions: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	normalImpulses: List[F64],
+	tangentImpulses: List[F64],
+	velocityBias: List[F64],
+	contactMu: List[F64],
+	invSumMass: List[F64],
+	count: I64,
+) {
 	var ci = 0
 	for ci < count {
 		let ia = contactA[ci]
@@ -53,50 +308,68 @@ pub fun SolveContacts(
 		var nx = contactNx[ci]
 		var ny = contactNy[ci]
 		let lenSq = nx * nx + ny * ny
-		if !math.IsFinite(lenSq) || !(lenSq > 0.0) {
-			nx = 1.0
-			ny = 0.0
-			contactNx[ci] = 1.0
-			contactNy[ci] = 0.0
-		} else if math.Abs(lenSq - 1.0) > 1e-12 {
-			let inv = 1.0 / math.Sqrt(lenSq)
-			nx *= inv
-			ny *= inv
-			contactNx[ci] = nx
-			contactNy[ci] = ny
+		let diff = lenSq - 1.0
+		if !(diff >= -1e-12 && diff <= 1e-12) {
+			let n = SanitizeNormal(ci, nx, ny, lenSq, contactNx, contactNy)
+			nx = n.x
+			ny = n.y
 		}
 		normalImpulses[ci] = 0.0
 		tangentImpulses[ci] = 0.0
 		let invA = invMasses[ia]
 		let invB = invMasses[ib]
+		let sumInv = invA + invB
 		var bias = 0.0
-		if invA + invB > 0.0 {
+		if sumInv > 0.0 {
+			invSumMass[ci] = 1.0 / sumInv
 			let va = vels[ia]
 			let vb = vels[ib]
-			let rvx = vb.x - va.x
-			let rvy = vb.y - va.y
-			let vn = rvx * nx + rvy * ny
+			let vn = (vb.x - va.x) * nx + (vb.y - va.y) * ny
 			if vn < -RESTITUTION_VELOCITY_THRESHOLD {
-				let e = math.Max(restitutions[ia], restitutions[ib])
+				let ra = restitutions[ia]
+				let rb = restitutions[ib]
+				let e = if ra > rb { ra } else { rb }
 				bias = -e * vn
 			}
+		} else {
+			invSumMass[ci] = 0.0
 		}
 		velocityBias[ci] = bias
-		contactMu[ci] = math.Sqrt(frictions[ia] * frictions[ib])
+		let fa = frictions[ia]
+		let fb = frictions[ib]
+		contactMu[ci] = if fa == fb { fa } else { math.Sqrt(fa * fb) }
 		ci += 1
 	}
+}
 
-	// Phase 1: sequential impulses (normal accumulated clamp, then Coulomb friction).
+@NoGC
+fun SolvePhase1Inv(
+	vels: List[vecmath.Vec2],
+	invMasses: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	normalImpulses: List[F64],
+	tangentImpulses: List[F64],
+	velocityBias: List[F64],
+	contactMu: List[F64],
+	invSumMass: List[F64],
+	count: I64,
+	iterations: I64,
+) {
 	var iter = 0
-	for iter < iterations {
-		ci = 0
+	var active = true
+	for iter < iterations && active {
+		active = false
+		var ci = 0
 		for ci < count {
-			let ia = contactA[ci]
-			let ib = contactB[ci]
-			let invA = invMasses[ia]
-			let invB = invMasses[ib]
-			let sumInv = invA + invB
-			if sumInv > 0.0 {
+			let invSum = invSumMass[ci]
+			if invSum > 0.0 {
+				let ia = contactA[ci]
+				let ib = contactB[ci]
+				let invA = invMasses[ia]
+				let invB = invMasses[ib]
 				let nx = contactNx[ci]
 				let ny = contactNy[ci]
 				let va = vels[ia]
@@ -106,10 +379,8 @@ pub fun SolveContacts(
 				var vbx = vb.x
 				var vby = vb.y
 
-				let rvxN = vbx - vax
-				let rvyN = vby - vay
-				let vn = rvxN * nx + rvyN * ny
-				let deltaN = -(vn - velocityBias[ci]) / sumInv
+				let vn = (vbx - vax) * nx + (vby - vay) * ny
+				let deltaN = -(vn - velocityBias[ci]) * invSum
 				let oldN = normalImpulses[ci]
 				var newN = oldN + deltaN
 				if newN < 0.0 {
@@ -126,13 +397,8 @@ pub fun SolveContacts(
 					vby += iy * invB
 				}
 
-				// Fixed unit tangent (-ny, nx); accumulated impulse clamped to Coulomb cone.
-				let tx = -ny
-				let ty = nx
-				let rvxT = vbx - vax
-				let rvyT = vby - vay
-				let vt = rvxT * tx + rvyT * ty
-				let deltaT = -vt / sumInv
+				let vt = (vby - vay) * nx - (vbx - vax) * ny
+				let deltaT = -vt * invSum
 				let oldT = tangentImpulses[ci]
 				let maxFriction = contactMu[ci] * newN
 				var newT = oldT + deltaT
@@ -145,8 +411,8 @@ pub fun SolveContacts(
 				let applyT = newT - oldT
 				tangentImpulses[ci] = newT
 				if applyT != 0.0 {
-					let jx = tx * applyT
-					let jy = ty * applyT
+					let jx = -ny * applyT
+					let jy = nx * applyT
 					vax -= jx * invA
 					vay -= jy * invA
 					vbx += jx * invB
@@ -154,6 +420,7 @@ pub fun SolveContacts(
 				}
 
 				if applyN != 0.0 || applyT != 0.0 {
+					active = true
 					vels[ia] = vecmath.Vec2.New(vax, vay)
 					vels[ib] = vecmath.Vec2.New(vbx, vby)
 				}
@@ -162,34 +429,107 @@ pub fun SolveContacts(
 		}
 		iter += 1
 	}
+}
 
-	// Phase 2: Baumgarte position correction with slop, rate-limited by dt.
-	let beta = math.Min(1.0, BAUMGARTE_RATE * dt)
-	if beta > 0.0 {
-		ci = 0
-		for ci < count {
-			let depth = contactPen[ci] - PENETRATION_SLOP
-			if depth > 0.0 {
+@NoGC
+fun SolvePhase2Inv(
+	poses: List[vecmath.Vec2],
+	invMasses: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	contactPen: List[F64],
+	invSumMass: List[F64],
+	count: I64,
+	beta: F64,
+) {
+	var ci = 0
+	for ci < count {
+		let depth = contactPen[ci] - PENETRATION_SLOP
+		if depth > 0.0 {
+			let invSum = invSumMass[ci]
+			if invSum > 0.0 {
 				let ia = contactA[ci]
 				let ib = contactB[ci]
 				let invA = invMasses[ia]
 				let invB = invMasses[ib]
-				let sumInv = invA + invB
-				if sumInv > 0.0 {
-					let nx = contactNx[ci]
-					let ny = contactNy[ci]
-					let corr = depth * beta / sumInv
-					if invA > 0.0 {
-						let pa = poses[ia]
-						poses[ia] = vecmath.Vec2.New(pa.x - nx * corr * invA, pa.y - ny * corr * invA)
-					}
-					if invB > 0.0 {
-						let pb = poses[ib]
-						poses[ib] = vecmath.Vec2.New(pb.x + nx * corr * invB, pb.y + ny * corr * invB)
-					}
+				let nx = contactNx[ci]
+				let ny = contactNy[ci]
+				let corr = depth * beta * invSum
+				if invA > 0.0 {
+					let pa = poses[ia]
+					poses[ia] = vecmath.Vec2.New(pa.x - nx * corr * invA, pa.y - ny * corr * invA)
+				}
+				if invB > 0.0 {
+					let pb = poses[ib]
+					poses[ib] = vecmath.Vec2.New(pb.x + nx * corr * invB, pb.y + ny * corr * invB)
 				}
 			}
-			ci += 1
 		}
+		ci += 1
+	}
+}
+
+/// Internal solver entry point accepting caller-owned `invSumMass` scratch storage
+/// to eliminate Phase 1 & Phase 2 divisions while keeping each phase compact for LICM.
+@NoGC
+fun SolveContactsWithInvMass(
+	poses: List[vecmath.Vec2],
+	vels: List[vecmath.Vec2],
+	invMasses: List[F64],
+	restitutions: List[F64],
+	frictions: List[F64],
+	contactA: List[I64],
+	contactB: List[I64],
+	contactNx: List[F64],
+	contactNy: List[F64],
+	contactPen: List[F64],
+	normalImpulses: List[F64],
+	tangentImpulses: List[F64],
+	velocityBias: List[F64],
+	contactMu: List[F64],
+	invSumMass: List[F64],
+	iterations: I64,
+	dt: F64,
+) -> Unit {
+	let count = contactA.Len()
+	if count <= 0 || iterations <= 0 {
+		return
+	}
+	SolvePhase0Inv(
+		vels,
+		invMasses,
+		restitutions,
+		frictions,
+		contactA,
+		contactB,
+		contactNx,
+		contactNy,
+		normalImpulses,
+		tangentImpulses,
+		velocityBias,
+		contactMu,
+		invSumMass,
+		count,
+	)
+	SolvePhase1Inv(
+		vels,
+		invMasses,
+		contactA,
+		contactB,
+		contactNx,
+		contactNy,
+		normalImpulses,
+		tangentImpulses,
+		velocityBias,
+		contactMu,
+		invSumMass,
+		count,
+		iterations,
+	)
+	let beta = math.Min(1.0, BAUMGARTE_RATE * dt)
+	if beta > 0.0 {
+		SolvePhase2Inv(poses, invMasses, contactA, contactB, contactNx, contactNy, contactPen, invSumMass, count, beta)
 	}
 }

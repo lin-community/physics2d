@@ -7,9 +7,9 @@
 ## 特性
 
 - **确定性固定步长推进**：`World2d.Step(dtMs)` 完全由调用方注入毫秒（不读取系统时钟、无随机数、无全局可变状态），内部按 `fixedDtMs` 累积并最多执行 `maxSubSteps` 个固定子步。相同初态与调用序列得到逐位一致的状态。
-- **O(N) 空间哈希宽相**：复用平坦开放寻址格表与桶列表，跨 Pass 缓存 `CellRange` 消除重复计算，支持增量 `PushBody`/`UpdateBody`/`SwapRemoveBody` 维护与规范化 `(minId, maxId)` 对去重。跨越多格的大物体（如静态地面/侧墙）自动进入 oversized 列表单独检测，避免格表爆炸；常规刚体不做 O(N²) 全对扫描。
-- **线程安全空间查询（`Raycast` 与 `QueryAabb`）**：`World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` 提供 Circle、AABB 与凸逆时针 Polygon（Cyrus-Beck）的精确 `@NoGC` 解析求交，并在只读 2D DDA 网格遍历上加速（超大射线自动回退线性扫描）。`World2d.QueryAabb(region) -> List[I64]` 按升序确定性返回重叠实体 ID，不修改内部 stamp 缓冲，并发只读零数据竞争，并在小查询上避免 `Map` 分配（命中数 `>=64` 时回退至 `Map` 去重）。
-- **逐体休眠与唤醒**：`Body.sleeping` 在动态刚体连续 `sleepTimeThresholdMs` 保持低于 `sleepSpeedThreshold` 后跳过积分与静态/休眠配对（默认由 `PhysicsOptions.allowSleeping` 开启）。醒着刚体碰撞、`RemoveBody`、`SetBody` 会确定性唤醒相关休眠体；当全部动态刚体处于休眠态时，`Step` 直接快速返回。
+- **O(N) 空间哈希宽相**：复用平坦开放寻址格表与桶列表，采用免除法的逆格尺寸量化与平坦 SoA AABB/格范围存储，支持增量 `PushBody`/`UpdateBody`/`SwapRemoveBody` 维护，并通过 O(1) 规范交集格去重消除 Pass 2 哈希查找与 stamp 写入。跨越多格的大物体（如静态地面/侧墙）自动进入 oversized 列表单独检测，避免格表爆炸；常规刚体不做 O(N²) 全对扫描。
+- **线程安全空间查询（`Raycast`、`QueryAabb` 与 `QueryAabbInto`）**：`World2d.Raycast(origin, dir, maxDist) -> ?Raycast2dHit` 提供 Circle、AABB 与凸逆时针 Polygon（Cyrus-Beck）的精确 `@NoGC` 解析求交，并在预计算方向倒数的只读 2D DDA 网格遍历上加速（超大射线自动回退线性扫描）。`World2d.QueryAabb(region) -> List[I64]` 与零分配 `World2d.QueryAabbInto(region, out)` 通过 O(1) 规范格去重按升序确定性返回重叠实体 ID（无 `Map` 分配、不修改内部状态、并发只读零数据竞争）。
+- **逐体休眠与唤醒**：`Body.sleeping` 在动态刚体连续 `sleepTimeThresholdMs` 保持低于 `sleepSpeedThreshold` 后跳过积分与静态/休眠配对（默认由 `PhysicsOptions.allowSleeping` 开启）。醒着刚体碰撞、`RemoveBody`、`SetBody` 会确定性唤醒相关休眠体；内部增量维护活跃动态体计数，全休眠时 `Step` 直接 O(1) 快速返回。
 - **精确凸形状窄相（`@NoGC`）**：Circle–Circle、AABB–AABB、Circle–AABB（含圆心落在盒内的最近面处理）、Circle–凸多边形（最近边界点/内部包含）与凸多边形 SAT（Polygon/Polygon 与 AABB/Polygon）。接触法线有限、单位长、统一由 A 指向 B；零距离重合使用确定性回退法线 `(1, 0)`，绝不除零。
 - **Sequential Impulse 求解器（`@NoGC`）**：累积法向冲量、库伦切向摩擦冲量截断、带速度阈值的恢复系数、线性阻尼，以及带穿透 slop 与按步长缩放的 Baumgarte 因子位置修正。求解器缓冲全部由调用方复用，零堆分配。
 - **严格校验与结构化错误**：`PhysicsErrorKind { DuplicateBody, InvalidBody, InvalidConfig, LimitExceeded }`；校验有限的位置/速度、正的尺寸、动态质量、恢复系数/摩擦区间、休眠阈值、位于 `maxPolygonVerts` 内的严格凸逆时针多边形与 `maxBodies` 上限。
@@ -20,10 +20,10 @@
 ```toml
 [dependencies]
 "lin-community/vecmath" = ">=0.1.5"
-"lin-community/physics2d" = "0.1.4"
+"lin-community/physics2d" = "0.1.5"
 ```
 
-需要 Lin `>=0.22.0`。
+需要 Lin `>=0.22.0-rc.1`。
 
 ```bash
 lin fetch .
@@ -114,7 +114,7 @@ pub fun Main() -> I64 {
 ## API 概览
 
 - 类型：`PhysicsLimits`、`PhysicsOptions`（含 `allowSleeping`、`sleepSpeedThreshold`、`sleepTimeThresholdMs`）、`Shape`（`Circle`/`Aabb`/`Polygon`）、`Body`（含 `sleeping`）、`Contact`、`Collision`、`BroadphasePair`、`Raycast2dHit`、`PhysicsErrorKind`、`PhysicsError`。
-- 世界：`World2d.New(opts)`、`AddBody(body)`、`RemoveBody(entity) -> Bool`、`Body(entity) -> ?Body`、`SetBody(body)`、`Step(dtMs)`、`Raycast(origin, dir, maxDist) -> ?Raycast2dHit`、`QueryAabb(region) -> List[I64]`、`BodyCount()`、`ContactCount()`、`Contacts()`、`AccumulatorMs()`、`Clear()`。
+- 世界：`World2d.New(opts)`、`AddBody(body)`、`RemoveBody(entity) -> Bool`、`Body(entity) -> ?Body`、`SetBody(body)`、`Step(dtMs)`、`Raycast(origin, dir, maxDist) -> ?Raycast2dHit`、`QueryAabb(region) -> List[I64]`、`QueryAabbInto(region, out)`、`BodyCount()`、`ContactCount()`、`Contacts()`、`AccumulatorMs()`、`Clear()`。
 - 宽相：`SpatialHash.New(cellSize)`、`FindPairs(bodies)`、`FindPairsPacked(poses, shapes)`、`PushBody(aabb)`、`UpdateBody(idx, aabb)`、`SwapRemoveBody(idx)`、`QueryAabbPacked(region)`、`Pairs()`、`PairCount()`、`OversizedCount()`、`TouchedCellCount()`、`Clear()`。
 - 窄相：`Collide(pa, sa, pb, sb) -> Collision`、`ShapeAabb(pos, shape) -> Aabb2`。
 - 求解器：`SolveContacts(poses, vels, invMasses, restitutions, frictions, contactA, contactB, contactNx, contactNy, contactPen, normalImpulses, tangentImpulses, velocityBias, contactMu, iterations, dt)`。
@@ -123,25 +123,24 @@ pub fun Main() -> I64 {
 
 ## 性能基线
 
-历史基线，在空闲机器上使用隔离官方 Lin `0.21.3`（`aarch64-macos`，`LIN_HOME=lin/.lin/toolchains/0.21.3`）单队列串行实测，对比 `0.1.2`（Before）与 `0.1.3`（After），早于 `0.1.4` 小查询免 `Map` 快路径优化：
+在 Apple Silicon (`aarch64-macos`) 上使用官方 `Lin 0.22.0-rc.1`（`--opt speed`）单队列串行实测，对比 `0.1.4`（Before）与 `0.1.5`（After，100% 安全零 `unsafe`）：
 
 ```bash
-$LIN bench . --samples 5 --time 200ms
+$LIN bench . --opt speed --samples 5 --time 300ms
 ```
 
-| 基准 | Before 中位数 | After 中位数 | 变化 | B/op | allocs/op | 说明 |
+| 基准 | 0.1.4 中位数 | 0.1.5 中位数 | 加速比 | B/op | allocs/op | 说明 |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `BenchStep500Bodies` | 648.1 µs | 678.5 µs | +4.7% | 440 B → 496 B | 0 → 0 | 静态容器内 500 个混合 Circle/AABB 刚体执行一次 `Step(16.6667)` |
-| `BenchStep500BodiesSleeping` *(新增)* | — | 581.9 ns | 较活跃态 1,166× | 0 B | 0 | 500 个已进入稳态休眠刚体执行一次 `Step(16.6667)`（全休眠快退） |
-| `BenchBroadphase1000Bodies` | 523.1 µs | 320.9 µs | -38.7% (1.63×) | 0 B | 0 | 1,000 个混合刚体、`cellSize = 4.0`、复用空间哈希并缓存 `CellRange` |
-| `BenchOverlapPolygonSat` | 7.2 µs | 6.1 µs | -15.3% (1.18×) | 0 B | 0 | 六边形与八边形凸 SAT 重叠检测 |
-| `BenchSolver200Contacts` | 49.2 µs | 39.4 µs | -19.9% (1.25×) | 0 B | 0 | 200 个接触 × 6 次顺序冲量迭代与位置修正 |
-| `BenchRaycastWorld1000` *(新增)* | — | 46.1 µs | 新增 | 0 B | 0 | 1,000 个刚体世界中连续 64 条射线检测（只读 2D DDA） |
-| `BenchQueryAabbWorld1000` *(新增)* | — | 1.1 ms | 新增 | 87.4 KB | 1019 | 1,000 个刚体世界中 64 次局部 AABB 查询（线程安全只读 `Map` 去重） |
+| `BenchStep500Bodies` | 386.1 µs | 337.4 µs | 1.14× | 261 B | 0 | 静态容器内 500 个混合 Circle/AABB 刚体执行一次 `Step(16.6667)` |
+| `BenchStep500BodiesSleeping` | 1.7 µs | 41.6 ns | 40.9× | 0 B | 0 | 500 个已进入稳态休眠刚体执行一次 `Step(16.6667)`（O(1) 活跃计数快退） |
+| `BenchBroadphase1000Bodies` | 164.5 µs | 87.8 µs | 1.87× | 0 B | 0 | 1,000 个混合刚体、`cellSize = 4.0`、规范格 Pass 2 与免除法格坐标量化 |
+| `BenchOverlapPolygonSat` | 3.2 µs | 714.9 ns | 4.48× | 0 B | 0 | 六边形与八边形凸 SAT（局部顶点特化 + 惰性 `Sqrt`；`clang -O3` C 参考：`73.9 ns`） |
+| `BenchSolver200Contacts` | 28.8 µs | 17.2 µs | 1.67× | 0 B | 0 | 200 个接触 × 6 次顺序冲量迭代（分相 LICM 友好循环 + 零变化精确收敛早退） |
+| `BenchRaycastWorld1000` | 28.8 µs | 28.4 µs | 1.01× | 0 B | 0 | 1,000 个刚体世界中连续 64 条射线检测（只读 2D DDA + 预计算方向倒数） |
+| `BenchQueryAabbWorld1000` | 111.1 µs | 53.5 µs | 2.08× | 36.8 KB → 13.7 KB | 513 → 139 | 1,000 个刚体世界中 64 次局部 AABB 查询（O(1) 规范格去重 + 原地实体 ID 映射） |
+| `BenchQueryAabbIntoWorld1000` *(新增)* | — | 35.4 µs | 较 0.1.4 提升 3.14× | 0 B | 0 | 64 次局部 AABB 查询复用调用方 `List[I64]` 缓冲（`World2d.QueryAabbInto`） |
 
-七个基准均通过 `b.Keep(...)` 消费结果，未缓存固定答案或关闭校验。
-
-说明：在历史 `0.1.3` 基线中，`BenchQueryAabbWorld1000` 在 64 次跨格查询下分配 `87.4 KB` / `1019 allocs/op`，系 `QueryAabbReadOnly` 为保证并发只读 `World2d.QueryAabb` 在 `--race` 下零数据竞争而使用局部 `seen: Map[I64, Bool]`（不修改 `SpatialHash.stamps`）的权衡。后续版本在小规模只读 AABB 查询上已避免 `Map` 分配（命中数 `>=64` 时回退至 `Map`）；单线程零分配查询场景可直接调用 `SpatialHash.QueryAabbPacked`。
+八个基准均通过 `b.Keep(...)` 消费结果，未缓存固定答案或关闭校验。
 
 ## 测试
 
