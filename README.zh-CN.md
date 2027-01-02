@@ -20,10 +20,10 @@
 ```toml
 [dependencies]
 "lin-community/vecmath" = ">=0.1.5"
-"lin-community/physics2d" = "0.1.5"
+"lin-community/physics2d" = "0.1.7"
 ```
 
-需要 Lin `>=0.22.0-rc.1`。
+需要 Lin `>=0.22.0`。
 
 ```bash
 lin fetch .
@@ -123,32 +123,33 @@ pub fun Main() -> I64 {
 
 ## 性能基线
 
-在 Apple Silicon (`aarch64-macos`) 上使用官方 `Lin 0.22.0-rc.1`（`--opt speed`）单队列串行实测，对比 `0.1.4`（Before）与 `0.1.5`（After，100% 安全零 `unsafe`）：
+在 Apple Silicon (`aarch64-macos`) 上使用官方 `Lin 0.22.0`（`--opt speed`, `samples=3, time=100ms`）实测，对比 `0.1.6` 基线（`pre_opt`）与 `0.1.7`（100% 安全零 `unsafe`）：
 
 ```bash
-$LIN bench . --opt speed --samples 5 --time 300ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| 基准 | 0.1.4 中位数 | 0.1.5 中位数 | 加速比 | B/op | allocs/op | 说明 |
+| 基准 | 0.1.6 中位数 | 0.1.7 中位数 | 对比 `pre_opt` | B/op | allocs/op | 说明 |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `BenchStep500Bodies` | 386.1 µs | 337.4 µs | 1.14× | 261 B | 0 | 静态容器内 500 个混合 Circle/AABB 刚体执行一次 `Step(16.6667)` |
-| `BenchStep500BodiesSleeping` | 1.7 µs | 41.6 ns | 40.9× | 0 B | 0 | 500 个已进入稳态休眠刚体执行一次 `Step(16.6667)`（O(1) 活跃计数快退） |
-| `BenchBroadphase1000Bodies` | 164.5 µs | 87.8 µs | 1.87× | 0 B | 0 | 1,000 个混合刚体、`cellSize = 4.0`、规范格 Pass 2 与免除法格坐标量化 |
-| `BenchOverlapPolygonSat` | 3.2 µs | 714.9 ns | 4.48× | 0 B | 0 | 六边形与八边形凸 SAT（局部顶点特化 + 惰性 `Sqrt`；`clang -O3` C 参考：`73.9 ns`） |
-| `BenchSolver200Contacts` | 28.8 µs | 17.2 µs | 1.67× | 0 B | 0 | 200 个接触 × 6 次顺序冲量迭代（分相 LICM 友好循环 + 零变化精确收敛早退） |
-| `BenchRaycastWorld1000` | 28.8 µs | 28.4 µs | 1.01× | 0 B | 0 | 1,000 个刚体世界中连续 64 条射线检测（只读 2D DDA + 预计算方向倒数） |
-| `BenchQueryAabbWorld1000` | 111.1 µs | 53.5 µs | 2.08× | 36.8 KB → 13.7 KB | 513 → 139 | 1,000 个刚体世界中 64 次局部 AABB 查询（O(1) 规范格去重 + 原地实体 ID 映射） |
-| `BenchQueryAabbIntoWorld1000` *(新增)* | — | 35.4 µs | 较 0.1.4 提升 3.14× | 0 B | 0 | 64 次局部 AABB 查询复用调用方 `List[I64]` 缓冲（`World2d.QueryAabbInto`） |
+| `BenchStep500Bodies` | 472.7 µs | 345.2 µs | -27.0% | 805 B | 0 | 静态容器内 500 个混合 Circle/AABB 刚体执行一次 `Step(16.6667)` |
+| `BenchStep500BodiesSleeping` | 54.5 ns | 42.4 ns | -22.3% | 0 B | 0 | 500 个已进入稳态休眠刚体执行一次 `Step(16.6667)`（O(1) 活跃计数快退） |
+| `BenchBroadphase1000Bodies` | 102.3 µs | 72.8 µs | -28.8% | 0 B | 0 | 1,000 个混合刚体、`cellSize = 4.0`、SoA 提升 Pass 2 与冷路径扩容 |
+| `BenchOverlapPolygonSat` | 996.1 ns | 589.6 ns | -40.8% | 0 B | 0 | 六边形与八边形凸 SAT（扁平局部顶点投影 + 惰性 `Sqrt`） |
+| `BenchSolver200Contacts` | 20.4 µs | 17.6 µs | -13.6% | 0 B | 0 | 200 个接触 × 6 次顺序冲量迭代（分相 LICM 友好循环 + 零变化精确收敛早退） |
+| `BenchRaycastWorld1000` | 38.9 µs | 31.7 µs | -18.4% | 0 B | 0 | 1,000 个刚体世界中连续 64 条射线检测（只读 2D DDA + 预计算方向倒数） |
+| `BenchQueryAabbWorld1000` | 70.4 µs | 69.0 µs | -2.0% | 13.6 KB | 138 | 1,000 个刚体世界中 64 次局部 AABB 查询（O(1) 规范格去重 + 原地实体 ID 映射） |
+| `BenchQueryAabbIntoWorld1000` | 48.4 µs | 44.3 µs | -8.3% | 0 B | 0 | 64 次局部 AABB 查询复用调用方 `List[I64]` 缓冲（`World2d.QueryAabbInto`） |
 
 八个基准均通过 `b.Keep(...)` 消费结果，未缓存固定答案或关闭校验。
 
 ## 测试
 
 ```bash
-$LIN fmt --check .
-$LIN check --deny-warnings .
-$LIN test --no-cache -v .
-$LIN test --no-cache --race -v .
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
+lin test --no-cache --race -v .
 ```
 
 覆盖内容：

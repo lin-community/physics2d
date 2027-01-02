@@ -20,10 +20,10 @@ Pure-Lin deterministic 2D physics engine: fixed-step stepping, spatial hash broa
 ```toml
 [dependencies]
 "lin-community/vecmath" = ">=0.1.5"
-"lin-community/physics2d" = "0.1.5"
+"lin-community/physics2d" = "0.1.7"
 ```
 
-Requires Lin `>=0.22.0-rc.1`.
+Requires Lin `>=0.22.0`.
 
 ```bash
 lin fetch .
@@ -123,32 +123,33 @@ Material mixing is deterministic: contact restitution uses `max(eA, eB)` and fri
 
 ## Performance Baselines
 
-Measured serially on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-rc.1` (`--opt speed`), comparing `0.1.4` (Before) vs `0.1.5` (After, 100% safe / zero `unsafe`):
+Measured on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0` (`--opt speed`, `samples=3, time=100ms`), comparing `0.1.6` baseline (`pre_opt`) vs `0.1.7` (100% safe / zero `unsafe`):
 
 ```bash
-$LIN bench . --opt speed --samples 5 --time 300ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| Benchmark | 0.1.4 Median | 0.1.5 Median | Speedup | B/op | allocs/op | Notes |
+| Benchmark | 0.1.6 Median | 0.1.7 Median | vs `pre_opt` | B/op | allocs/op | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `BenchStep500Bodies` | 386.1 µs | 337.4 µs | 1.14× | 261 B | 0 | 500 mixed Circle/AABB bodies in a static arena, one `Step(16.6667)` |
-| `BenchStep500BodiesSleeping` | 1.7 µs | 41.6 ns | 40.9× | 0 B | 0 | 500 settled sleeping bodies, O(1) awake-counter early-out |
-| `BenchBroadphase1000Bodies` | 164.5 µs | 87.8 µs | 1.87× | 0 B | 0 | 1,000 mixed bodies, `cellSize = 4.0`, canonical-cell Pass 2 + division-free quantization |
-| `BenchOverlapPolygonSat` | 3.2 µs | 714.9 ns | 4.48× | 0 B | 0 | 6-gon vs 8-gon convex SAT (specialized local-vertex SAT + lazy `Sqrt`; `clang -O3` C ref: `73.9 ns`) |
-| `BenchSolver200Contacts` | 28.8 µs | 17.2 µs | 1.67× | 0 B | 0 | 200 contacts × 6 sequential impulse iterations (split LICM-friendly phases + exact zero-change convergence early-out) |
-| `BenchRaycastWorld1000` | 28.8 µs | 28.4 µs | 1.01× | 0 B | 0 | 64 raycasts in a 1,000-body world (read-only 2D DDA + precomputed reciprocals) |
-| `BenchQueryAabbWorld1000` | 111.1 µs | 53.5 µs | 2.08× | 36.8 KB → 13.7 KB | 513 → 139 | 64 local AABB queries in a 1,000-body world (O(1) canonical-cell dedup + in-place entity map) |
-| `BenchQueryAabbIntoWorld1000` *(new)* | — | 35.4 µs | 3.14× vs 0.1.4 | 0 B | 0 | 64 local AABB queries reusing a caller-owned `List[I64]` buffer via `World2d.QueryAabbInto` |
+| `BenchStep500Bodies` | 472.7 µs | 345.2 µs | -27.0% | 805 B | 0 | 500 mixed Circle/AABB bodies in a static arena, one `Step(16.6667)` |
+| `BenchStep500BodiesSleeping` | 54.5 ns | 42.4 ns | -22.3% | 0 B | 0 | 500 settled sleeping bodies, O(1) awake-counter early-out |
+| `BenchBroadphase1000Bodies` | 102.3 µs | 72.8 µs | -28.8% | 0 B | 0 | 1,000 mixed bodies, `cellSize = 4.0`, hoisted SoA Pass 2 + cold-path table growth |
+| `BenchOverlapPolygonSat` | 996.1 ns | 589.6 ns | -40.8% | 0 B | 0 | 6-gon vs 8-gon convex SAT (flat local-vertex projection + lazy `Sqrt`) |
+| `BenchSolver200Contacts` | 20.4 µs | 17.6 µs | -13.6% | 0 B | 0 | 200 contacts × 6 sequential impulse iterations (split LICM-friendly phases + exact zero-change convergence early-out) |
+| `BenchRaycastWorld1000` | 38.9 µs | 31.7 µs | -18.4% | 0 B | 0 | 64 raycasts in a 1,000-body world (read-only 2D DDA + precomputed reciprocals) |
+| `BenchQueryAabbWorld1000` | 70.4 µs | 69.0 µs | -2.0% | 13.6 KB | 138 | 64 local AABB queries in a 1,000-body world (O(1) canonical-cell dedup + in-place entity map) |
+| `BenchQueryAabbIntoWorld1000` | 48.4 µs | 44.3 µs | -8.3% | 0 B | 0 | 64 local AABB queries reusing a caller-owned `List[I64]` buffer via `World2d.QueryAabbInto` |
 
 All eight benchmarks consume results through `b.Keep(...)` without caching fixed answers or bypassing validation.
 
 ## Testing
 
 ```bash
-$LIN fmt --check .
-$LIN check --deny-warnings .
-$LIN test --no-cache -v .
-$LIN test --no-cache --race -v .
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
+lin test --no-cache --race -v .
 ```
 
 Coverage includes:

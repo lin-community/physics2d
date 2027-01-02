@@ -1,0 +1,278 @@
+//! Convex SAT narrowphase kernels (`PolyPolySat` and `AabbPolySat`).
+//!
+//! Operates in polygon-local vertex coordinates with lazy `Sqrt` normalization
+//! so non-improving axes avoid square-root evaluation.
+
+import core.math
+import vecmath
+
+struct SatState {
+	separated: Bool
+	found: Bool
+	bestOverlap: F64
+	bestOverlapSq: F64
+	bestAxisX: F64
+	bestAxisY: F64
+}
+
+@NoGC
+fun ProjectPolyAxis(verts: List[vecmath.Vec2], n: I64, ax: F64, ay: F64) -> vecmath.Vec2 {
+	var lo = verts[0].x * ax + verts[0].y * ay
+	var hi = lo
+	var i = 1
+	for i < n {
+		let v = verts[i]
+		let d = v.x * ax + v.y * ay
+		if d < lo {
+			lo = d
+		}
+		if d > hi {
+			hi = d
+		}
+		i += 1
+	}
+	vecmath.Vec2.New(lo, hi)
+}
+
+@NoGC
+fun TestPolyEdgeAxes(
+	edges: List[vecmath.Vec2],
+	edgeCount: I64,
+	vertsA: List[vecmath.Vec2],
+	na: I64,
+	vertsB: List[vecmath.Vec2],
+	nb: I64,
+	relX: F64,
+	relY: F64,
+	init: SatState,
+) -> SatState {
+	var found = init.found
+	var bestOverlap = init.bestOverlap
+	var bestOverlapSq = init.bestOverlapSq
+	var bestAxisX = init.bestAxisX
+	var bestAxisY = init.bestAxisY
+	var v0 = edges[0]
+	var e = 0
+	for e < edgeCount {
+		e += 1
+		let next = if e < edgeCount { e } else { 0 }
+		let v1 = edges[next]
+		let ex = v1.x - v0.x
+		let ey = v1.y - v0.y
+		v0 = v1
+		let lenSq = ex * ex + ey * ey
+		if !(lenSq > 0.0) {
+			continue
+		}
+		let ax = ey
+		let ay = -ex
+		let rangeA = ProjectPolyAxis(vertsA, na, ax, ay)
+		let rangeB = ProjectPolyAxis(vertsB, nb, ax, ay)
+		let offB = relX * ax + relY * ay
+		let loB = rangeB.x + offB
+		let hiB = rangeB.y + offB
+		let minHi = if rangeA.y < hiB { rangeA.y } else { hiB }
+		let maxLo = if rangeA.x > loB { rangeA.x } else { loB }
+		let rawOverlap = minHi - maxLo
+		if !(rawOverlap > 0.0) {
+			return SatState{
+				separated: true
+				found: false
+				bestOverlap: bestOverlap
+				bestOverlapSq: bestOverlapSq
+				bestAxisX: bestAxisX
+				bestAxisY: bestAxisY
+			}
+		}
+		if found && !(rawOverlap * rawOverlap <= bestOverlapSq * lenSq * SAT_LAZY_EPS) {
+			continue
+		}
+		let inv = 1.0 / math.Sqrt(lenSq)
+		let nx = ax * inv
+		let ny = ay * inv
+		let overlap = rawOverlap * inv
+		if math.IsFinite(nx) && math.IsFinite(ny) && (!found || overlap < bestOverlap) {
+			found = true
+			bestOverlap = overlap
+			bestOverlapSq = overlap * overlap
+			bestAxisX = nx
+			bestAxisY = ny
+		}
+	}
+	SatState{
+		separated: false
+		found: found
+		bestOverlap: bestOverlap
+		bestOverlapSq: bestOverlapSq
+		bestAxisX: bestAxisX
+		bestAxisY: bestAxisY
+	}
+}
+
+@NoGC
+fun OrientSatNormal(dx: F64, dy: F64, axisX: F64, axisY: F64) -> vecmath.Vec2 {
+	let dot = dx * axisX + dy * axisY
+	if dot < 0.0 {
+		return FiniteUnitOrFallback(-axisX, -axisY)
+	}
+	if dot == 0.0 {
+		return vecmath.Vec2.New(FALLBACK_AXIS_X, FALLBACK_AXIS_Y)
+	}
+	FiniteUnitOrFallback(axisX, axisY)
+}
+
+@NoGC
+fun PolyPolySat(
+	pa: vecmath.Vec2,
+	vertsA: List[vecmath.Vec2],
+	pb: vecmath.Vec2,
+	vertsB: List[vecmath.Vec2],
+) -> Collision {
+	let na = vertsA.Len()
+	let nb = vertsB.Len()
+	if na < 3 || nb < 3 {
+		return NoHit()
+	}
+	let relX = pb.x - pa.x
+	let relY = pb.y - pa.y
+	let init = SatState{
+		separated: false
+		found: false
+		bestOverlap: INF
+		bestOverlapSq: INF
+		bestAxisX: FALLBACK_AXIS_X
+		bestAxisY: FALLBACK_AXIS_Y
+	}
+	let afterA = TestPolyEdgeAxes(vertsA, na, vertsA, na, vertsB, nb, relX, relY, init)
+	if afterA.separated {
+		return NoHit()
+	}
+	let afterB = TestPolyEdgeAxes(vertsB, nb, vertsA, na, vertsB, nb, relX, relY, afterA)
+	if afterB.separated || !afterB.found {
+		return NoHit()
+	}
+	let ca = PolyCenter(pa, vertsA)
+	let cb = PolyCenter(pb, vertsB)
+	Collision{
+		hit: true
+		normal: OrientSatNormal(cb.x - ca.x, cb.y - ca.y, afterB.bestAxisX, afterB.bestAxisY)
+		penetration: afterB.bestOverlap
+	}
+}
+
+@NoGC
+fun AabbPolySat(
+	pa: vecmath.Vec2,
+	hax: F64,
+	hay: F64,
+	pb: vecmath.Vec2,
+	vertsB: List[vecmath.Vec2],
+	polyIsA: Bool,
+) -> Collision {
+	let nb = vertsB.Len()
+	if nb < 3 {
+		return NoHit()
+	}
+	let relX = pb.x - pa.x
+	let relY = pb.y - pa.y
+
+	// Test the two AABB axes (1, 0) and (0, 1) in a single pass over vertsB.
+	let first = vertsB[0]
+	var loBx = first.x
+	var hiBx = first.x
+	var loBy = first.y
+	var hiBy = first.y
+	var j = 1
+	for j < nb {
+		let v = vertsB[j]
+		if v.x < loBx {
+			loBx = v.x
+		}
+		if v.x > hiBx {
+			hiBx = v.x
+		}
+		if v.y < loBy {
+			loBy = v.y
+		}
+		if v.y > hiBy {
+			hiBy = v.y
+		}
+		j += 1
+	}
+	let ovX = (if hax < hiBx + relX { hax } else { hiBx + relX }) - (if -hax > loBx + relX {
+		-hax
+	} else {
+		loBx + relX
+	})
+	if !(ovX > 0.0) {
+		return NoHit()
+	}
+	let ovY = (if hay < hiBy + relY { hay } else { hiBy + relY }) - (if -hay > loBy + relY {
+		-hay
+	} else {
+		loBy + relY
+	})
+	if !(ovY > 0.0) {
+		return NoHit()
+	}
+	var bestOverlap = ovX
+	var bestAxisX = 1.0
+	var bestAxisY = 0.0
+	if ovY < bestOverlap {
+		bestOverlap = ovY
+		bestAxisX = 0.0
+		bestAxisY = 1.0
+	}
+	var bestOverlapSq = bestOverlap * bestOverlap
+
+	// Test edge normals of vertsB using O(1) AABB support projection.
+	var v0 = vertsB[0]
+	var e = 0
+	for e < nb {
+		e += 1
+		let next = if e < nb { e } else { 0 }
+		let v1 = vertsB[next]
+		let ex = v1.x - v0.x
+		let ey = v1.y - v0.y
+		v0 = v1
+		let lenSq = ex * ex + ey * ey
+		if !(lenSq > 0.0) {
+			continue
+		}
+		let ax = ey
+		let ay = -ex
+		let extA = hax * math.Abs(ax) + hay * math.Abs(ay)
+		let rangeB = ProjectPolyAxis(vertsB, nb, ax, ay)
+		let offB = relX * ax + relY * ay
+		let loB = rangeB.x + offB
+		let hiB = rangeB.y + offB
+		let minHi = if extA < hiB { extA } else { hiB }
+		let maxLo = if -extA > loB { -extA } else { loB }
+		let rawOverlap = minHi - maxLo
+		if !(rawOverlap > 0.0) {
+			return NoHit()
+		}
+		if !(rawOverlap * rawOverlap <= bestOverlapSq * lenSq * SAT_LAZY_EPS) {
+			continue
+		}
+		let inv = 1.0 / math.Sqrt(lenSq)
+		let nx = ax * inv
+		let ny = ay * inv
+		let overlap = rawOverlap * inv
+		if math.IsFinite(nx) && math.IsFinite(ny) && overlap < bestOverlap {
+			bestOverlap = overlap
+			bestOverlapSq = overlap * overlap
+			bestAxisX = nx
+			bestAxisY = ny
+		}
+	}
+
+	let cb = PolyCenter(pb, vertsB)
+	let dx = if polyIsA { pa.x - cb.x } else { cb.x - pa.x }
+	let dy = if polyIsA { pa.y - cb.y } else { cb.y - pa.y }
+	Collision{
+		hit: true
+		normal: OrientSatNormal(dx, dy, bestAxisX, bestAxisY)
+		penetration: bestOverlap
+	}
+}

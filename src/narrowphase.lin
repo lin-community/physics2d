@@ -1,5 +1,5 @@
 //! `@NoGC` narrowphase geometry: Circle/Circle, AABB/AABB, Circle/AABB,
-//! Circle/Convex-Polygon, and convex Polygon-Polygon SAT (including AABB-Polygon).
+//! Circle/Convex-Polygon, and convex Polygon-Polygon SAT (in `narrowphase_sat.lin`).
 //!
 //! Every returned `Collision` with `hit == true` has a finite unit `normal`
 //! pointing from shape A to shape B and `penetration > 0`. Coincident centers
@@ -201,6 +201,42 @@ fun PolyCenter(pos: vecmath.Vec2, verts: List[vecmath.Vec2]) -> vecmath.Vec2 {
 }
 
 @NoGC
+fun CirclePolyEdgeCollision(
+	cx: F64,
+	cy: F64,
+	r: F64,
+	verts: List[vecmath.Vec2],
+	edgeIdx: I64,
+	includeDepth: Bool,
+) -> Collision {
+	let count = verts.Len()
+	let v0 = verts[edgeIdx]
+	let next = if edgeIdx + 1 < count { edgeIdx + 1 } else { 0 }
+	let v1 = verts[next]
+	let ex = v1.x - v0.x
+	let ey = v1.y - v0.y
+	let lenSq = ex * ex + ey * ey
+	if !(lenSq > 0.0) {
+		return NoHit()
+	}
+	let inv = 1.0 / math.Sqrt(lenSq)
+	let outX = ey * inv
+	let outY = -ex * inv
+	var pen = r
+	if includeDepth {
+		let dist = -((cx - v0.x) * outX + (cy - v0.y) * outY)
+		if dist > 0.0 {
+			pen = r + dist
+		}
+	}
+	Collision{
+		hit: true
+		normal: FiniteUnitOrFallback(-outX, -outY)
+		penetration: pen
+	}
+}
+
+@NoGC
 fun CirclePoly(c: vecmath.Vec2, r: F64, polyPos: vecmath.Vec2, verts: List[vecmath.Vec2]) -> Collision {
 	let count = verts.Len()
 	if count < 3 {
@@ -250,54 +286,13 @@ fun CirclePoly(c: vecmath.Vec2, r: F64, polyPos: vecmath.Vec2, verts: List[vecma
 		e += 1
 	}
 	if inside {
-		let v0 = verts[nearestEdge]
-		let next = if nearestEdge + 1 < count {
-			nearestEdge + 1
-		} else {
-			0
-		}
-		let v1 = verts[next]
-		let ex = v1.x - v0.x
-		let ey = v1.y - v0.y
-		let lenSq = ex * ex + ey * ey
-		if !(lenSq > 0.0) {
-			return NoHit()
-		}
-		let inv = 1.0 / math.Sqrt(lenSq)
-		let outX = ey * inv
-		let outY = -ex * inv
-		var dist = -((cx - v0.x) * outX + (cy - v0.y) * outY)
-		if dist < 0.0 {
-			dist = 0.0
-		}
-		let normal = FiniteUnitOrFallback(-outX, -outY)
-		return Collision{ hit: true; normal: normal; penetration: r + dist }
+		return CirclePolyEdgeCollision(cx, cy, r, verts, nearestEdge, true)
 	}
 	if !(bestDistSq < r * r) {
 		return NoHit()
 	}
 	if !(bestDistSq > 0.0) {
-		let v0 = verts[nearestEdge]
-		let next = if nearestEdge + 1 < count {
-			nearestEdge + 1
-		} else {
-			0
-		}
-		let v1 = verts[next]
-		let ex = v1.x - v0.x
-		let ey = v1.y - v0.y
-		let lenSq = ex * ex + ey * ey
-		if !(lenSq > 0.0) {
-			return NoHit()
-		}
-		let inv = 1.0 / math.Sqrt(lenSq)
-		let outX = ey * inv
-		let outY = -ex * inv
-		return Collision{
-			hit: true
-			normal: FiniteUnitOrFallback(-outX, -outY)
-			penetration: r
-		}
+		return CirclePolyEdgeCollision(cx, cy, r, verts, nearestEdge, false)
 	}
 	let dist = math.Sqrt(bestDistSq)
 	if !math.IsFinite(dist) || !(dist > 0.0) {
@@ -306,328 +301,6 @@ fun CirclePoly(c: vecmath.Vec2, r: F64, polyPos: vecmath.Vec2, verts: List[vecma
 	let invDist = 1.0 / dist
 	let normal = FiniteUnitOrFallback((bestQx - cx) * invDist, (bestQy - cy) * invDist)
 	Collision{ hit: true; normal: normal; penetration: r - dist }
-}
-
-@NoGC
-fun PolyPolySat(
-	pa: vecmath.Vec2,
-	vertsA: List[vecmath.Vec2],
-	pb: vecmath.Vec2,
-	vertsB: List[vecmath.Vec2],
-) -> Collision {
-	let na = vertsA.Len()
-	let nb = vertsB.Len()
-	if na < 3 || nb < 3 {
-		return NoHit()
-	}
-	let relX = pb.x - pa.x
-	let relY = pb.y - pa.y
-	var bestOverlap = INF
-	var bestOverlapSq = INF
-	var bestAxisX = FALLBACK_AXIS_X
-	var bestAxisY = FALLBACK_AXIS_Y
-	var found = false
-
-	// Pass 0: edge normals of polygon A.
-	var v0 = vertsA[0]
-	var e = 0
-	for e < na {
-		let next = if e + 1 < na { e + 1 } else { 0 }
-		let v1 = vertsA[next]
-		let ex = v1.x - v0.x
-		let ey = v1.y - v0.y
-		v0 = v1
-		let lenSq = ex * ex + ey * ey
-		if lenSq > 0.0 {
-			let ax = ey
-			let ay = -ex
-			var loA = vertsA[0].x * ax + vertsA[0].y * ay
-			var hiA = loA
-			var i = 1
-			for i < na {
-				let va = vertsA[i]
-				let d = va.x * ax + va.y * ay
-				if d < loA {
-					loA = d
-				}
-				if d > hiA {
-					hiA = d
-				}
-				i += 1
-			}
-			var loB = vertsB[0].x * ax + vertsB[0].y * ay
-			var hiB = loB
-			var j = 1
-			for j < nb {
-				let vb = vertsB[j]
-				let d = vb.x * ax + vb.y * ay
-				if d < loB {
-					loB = d
-				}
-				if d > hiB {
-					hiB = d
-				}
-				j += 1
-			}
-			let offB = relX * ax + relY * ay
-			loB += offB
-			hiB += offB
-			let minHi = if hiA < hiB { hiA } else { hiB }
-			let maxLo = if loA > loB { loA } else { loB }
-			let rawOverlap = minHi - maxLo
-			if !(rawOverlap > 0.0) {
-				return NoHit()
-			}
-			if !found || rawOverlap * rawOverlap <= bestOverlapSq * lenSq * SAT_LAZY_EPS {
-				let inv = 1.0 / math.Sqrt(lenSq)
-				let nx = ax * inv
-				let ny = ay * inv
-				if math.IsFinite(nx) && math.IsFinite(ny) {
-					let overlap = rawOverlap * inv
-					if !found || overlap < bestOverlap {
-						found = true
-						bestOverlap = overlap
-						bestOverlapSq = overlap * overlap
-						bestAxisX = nx
-						bestAxisY = ny
-					}
-				}
-			}
-		}
-		e += 1
-	}
-
-	// Pass 1: edge normals of polygon B.
-	v0 = vertsB[0]
-	e = 0
-	for e < nb {
-		let next = if e + 1 < nb { e + 1 } else { 0 }
-		let v1 = vertsB[next]
-		let ex = v1.x - v0.x
-		let ey = v1.y - v0.y
-		v0 = v1
-		let lenSq = ex * ex + ey * ey
-		if lenSq > 0.0 {
-			let ax = ey
-			let ay = -ex
-			var loA = vertsA[0].x * ax + vertsA[0].y * ay
-			var hiA = loA
-			var i = 1
-			for i < na {
-				let va = vertsA[i]
-				let d = va.x * ax + va.y * ay
-				if d < loA {
-					loA = d
-				}
-				if d > hiA {
-					hiA = d
-				}
-				i += 1
-			}
-			var loB = vertsB[0].x * ax + vertsB[0].y * ay
-			var hiB = loB
-			var j = 1
-			for j < nb {
-				let vb = vertsB[j]
-				let d = vb.x * ax + vb.y * ay
-				if d < loB {
-					loB = d
-				}
-				if d > hiB {
-					hiB = d
-				}
-				j += 1
-			}
-			let offB = relX * ax + relY * ay
-			loB += offB
-			hiB += offB
-			let minHi = if hiA < hiB { hiA } else { hiB }
-			let maxLo = if loA > loB { loA } else { loB }
-			let rawOverlap = minHi - maxLo
-			if !(rawOverlap > 0.0) {
-				return NoHit()
-			}
-			if !found || rawOverlap * rawOverlap <= bestOverlapSq * lenSq * SAT_LAZY_EPS {
-				let inv = 1.0 / math.Sqrt(lenSq)
-				let nx = ax * inv
-				let ny = ay * inv
-				if math.IsFinite(nx) && math.IsFinite(ny) {
-					let overlap = rawOverlap * inv
-					if !found || overlap < bestOverlap {
-						found = true
-						bestOverlap = overlap
-						bestOverlapSq = overlap * overlap
-						bestAxisX = nx
-						bestAxisY = ny
-					}
-				}
-			}
-		}
-		e += 1
-	}
-
-	if !found {
-		return NoHit()
-	}
-	let ca = PolyCenter(pa, vertsA)
-	let cb = PolyCenter(pb, vertsB)
-	let dx = cb.x - ca.x
-	let dy = cb.y - ca.y
-	let dot = dx * bestAxisX + dy * bestAxisY
-	var nx = bestAxisX
-	var ny = bestAxisY
-	if dot < 0.0 {
-		nx = -bestAxisX
-		ny = -bestAxisY
-	} else if dot == 0.0 {
-		nx = FALLBACK_AXIS_X
-		ny = FALLBACK_AXIS_Y
-	}
-	Collision{
-		hit: true
-		normal: FiniteUnitOrFallback(nx, ny)
-		penetration: bestOverlap
-	}
-}
-
-@NoGC
-fun AabbPolySat(
-	pa: vecmath.Vec2,
-	hax: F64,
-	hay: F64,
-	pb: vecmath.Vec2,
-	vertsB: List[vecmath.Vec2],
-	polyIsA: Bool,
-) -> Collision {
-	let nb = vertsB.Len()
-	if nb < 3 {
-		return NoHit()
-	}
-	let relX = pb.x - pa.x
-	let relY = pb.y - pa.y
-
-	// Test the two AABB axes (1, 0) and (0, 1) in a single pass over vertsB.
-	let first = vertsB[0]
-	var loBx = first.x
-	var hiBx = first.x
-	var loBy = first.y
-	var hiBy = first.y
-	var j = 1
-	for j < nb {
-		let v = vertsB[j]
-		if v.x < loBx {
-			loBx = v.x
-		}
-		if v.x > hiBx {
-			hiBx = v.x
-		}
-		if v.y < loBy {
-			loBy = v.y
-		}
-		if v.y > hiBy {
-			hiBy = v.y
-		}
-		j += 1
-	}
-	let ovX = (if hax < hiBx + relX { hax } else { hiBx + relX }) - (if -hax > loBx + relX {
-		-hax
-	} else {
-		loBx + relX
-	})
-	if !(ovX > 0.0) {
-		return NoHit()
-	}
-	let ovY = (if hay < hiBy + relY { hay } else { hiBy + relY }) - (if -hay > loBy + relY {
-		-hay
-	} else {
-		loBy + relY
-	})
-	if !(ovY > 0.0) {
-		return NoHit()
-	}
-	var bestOverlap = ovX
-	var bestAxisX = 1.0
-	var bestAxisY = 0.0
-	if ovY < bestOverlap {
-		bestOverlap = ovY
-		bestAxisX = 0.0
-		bestAxisY = 1.0
-	}
-	var bestOverlapSq = bestOverlap * bestOverlap
-
-	// Test edge normals of vertsB using O(1) AABB support projection.
-	var v0 = vertsB[0]
-	var e = 0
-	for e < nb {
-		let next = if e + 1 < nb { e + 1 } else { 0 }
-		let v1 = vertsB[next]
-		let ex = v1.x - v0.x
-		let ey = v1.y - v0.y
-		v0 = v1
-		let lenSq = ex * ex + ey * ey
-		if lenSq > 0.0 {
-			let ax = ey
-			let ay = -ex
-			let extA = hax * math.Abs(ax) + hay * math.Abs(ay)
-			var loB = vertsB[0].x * ax + vertsB[0].y * ay
-			var hiB = loB
-			var k = 1
-			for k < nb {
-				let vb = vertsB[k]
-				let d = vb.x * ax + vb.y * ay
-				if d < loB {
-					loB = d
-				}
-				if d > hiB {
-					hiB = d
-				}
-				k += 1
-			}
-			let offB = relX * ax + relY * ay
-			loB += offB
-			hiB += offB
-			let minHi = if extA < hiB { extA } else { hiB }
-			let maxLo = if -extA > loB { -extA } else { loB }
-			let rawOverlap = minHi - maxLo
-			if !(rawOverlap > 0.0) {
-				return NoHit()
-			}
-			if rawOverlap * rawOverlap <= bestOverlapSq * lenSq * SAT_LAZY_EPS {
-				let inv = 1.0 / math.Sqrt(lenSq)
-				let nx = ax * inv
-				let ny = ay * inv
-				if math.IsFinite(nx) && math.IsFinite(ny) {
-					let overlap = rawOverlap * inv
-					if overlap < bestOverlap {
-						bestOverlap = overlap
-						bestOverlapSq = overlap * overlap
-						bestAxisX = nx
-						bestAxisY = ny
-					}
-				}
-			}
-		}
-		e += 1
-	}
-
-	let cb = PolyCenter(pb, vertsB)
-	let dx = if polyIsA { pa.x - cb.x } else { cb.x - pa.x }
-	let dy = if polyIsA { pa.y - cb.y } else { cb.y - pa.y }
-	let dot = dx * bestAxisX + dy * bestAxisY
-	var nx = bestAxisX
-	var ny = bestAxisY
-	if dot < 0.0 {
-		nx = -bestAxisX
-		ny = -bestAxisY
-	} else if dot == 0.0 {
-		nx = FALLBACK_AXIS_X
-		ny = FALLBACK_AXIS_Y
-	}
-	Collision{
-		hit: true
-		normal: FiniteUnitOrFallback(nx, ny)
-		penetration: bestOverlap
-	}
 }
 
 /// Collision query between two world-space shapes; normal points from A to B.

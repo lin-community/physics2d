@@ -3,10 +3,9 @@
 //!
 //! The cell table is a flat open-addressed array (linear probing) of reusable
 //! `List[I64]` buckets, avoiding per-step map allocation. `FindPairsPacked`
-//! runs in expected `O(N + P)` time for uniform body sizes where `P` is the
-//! number of AABB-overlapping pairs; it never performs an `O(N^2)` full scan of
-//! regular bodies. Pairs are canonical `(a, b)` dense indices with `a < b`,
-//! deduplicated across shared cells via O(1) canonical-cell intersection tests.
+//! (in `broadphase_pairs.lin`) runs in expected `O(N + P)` time for uniform
+//! body sizes where `P` is the number of AABB-overlapping pairs; it never
+//! performs an `O(N^2)` full scan of regular bodies.
 
 import core.math
 import vecmath
@@ -71,6 +70,22 @@ fun IsOversizedRange(minX: I64, maxX: I64, minY: I64, maxY: I64) -> Bool {
 		return true
 	}
 	nx * ny > MAX_CELLS_PER_BODY
+}
+
+fun SwapRemoveValue(list: List[I64], target: I64) {
+	var i = 0
+	let n = list.Len()
+	for i < n {
+		if list[i] == target {
+			let last = n - 1
+			if i != last {
+				list[i] = list[last]
+			}
+			_ = list.Pop()
+			return
+		}
+		i += 1
+	}
 }
 
 /// Reusable spatial hash grid. Create with `SpatialHash.New(cellSize)`.
@@ -204,29 +219,41 @@ def SpatialHash {
 		self.tableMask = newMask
 	}
 
-	fun GetOrCreateBucket(var self, cx: I64, cy: I64) -> I64 {
+	fun CreateBucketAt(var self, cx: I64, cy: I64, key: I64, slotIn: I64) -> I64 {
+		var slot = slotIn
 		if (self.cellCount + 1) * 2 >= self.cellKeys.Len() {
 			self.GrowTable()
+			let mask = self.tableMask
+			let keys = self.cellKeys
+			slot = HashKey(key) & mask
+			for keys[slot] != -1 {
+				slot = slot + 1 & mask
+			}
 		}
+		let bid = self.bucketLists.Len()
+		let bucket: List[I64] = []
+		self.bucketLists.Push(bucket)
+		self.bucketCx.Push(cx)
+		self.bucketCy.Push(cy)
+		self.bucketInTouched.Push(false)
+		self.cellKeys[slot] = key
+		self.cellVals[slot] = bid
+		self.cellCount += 1
+		bid
+	}
+
+	fun GetOrCreateBucket(var self, cx: I64, cy: I64) -> I64 {
 		let key = CellKey(cx, cy)
 		let mask = self.tableMask
+		let cellKeys = self.cellKeys
 		var slot = HashKey(key) & mask
 		for {
-			let k = self.cellKeys[slot]
+			let k = cellKeys[slot]
 			if k == key {
 				return self.cellVals[slot]
 			}
 			if k == -1 {
-				let bid = self.bucketLists.Len()
-				let bucket: List[I64] = []
-				self.bucketLists.Push(bucket)
-				self.bucketCx.Push(cx)
-				self.bucketCy.Push(cy)
-				self.bucketInTouched.Push(false)
-				self.cellKeys[slot] = key
-				self.cellVals[slot] = bid
-				self.cellCount += 1
-				return bid
+				return self.CreateBucketAt(cx, cy, key, slot)
 			}
 			slot = slot + 1 & mask
 		}
@@ -235,9 +262,10 @@ def SpatialHash {
 
 	fun FindBucket(self, key: I64) -> I64 {
 		let mask = self.tableMask
+		let cellKeys = self.cellKeys
 		var slot = HashKey(key) & mask
 		for {
-			let k = self.cellKeys[slot]
+			let k = cellKeys[slot]
 			if k == key {
 				return self.cellVals[slot]
 			}
@@ -272,13 +300,7 @@ def SpatialHash {
 		for cy <= maxY {
 			var cx = minX
 			for cx <= maxX {
-				let bid = self.GetOrCreateBucket(cx, cy)
-				let bucket = self.bucketLists[bid]
-				if !self.bucketInTouched[bid] {
-					self.bucketInTouched[bid] = true
-					self.touched.Push(bid)
-				}
-				bucket.Push(idx)
+				self.InsertSingleCell(idx, cx, cy)
 				cx += 1
 			}
 			cy += 1
@@ -287,19 +309,7 @@ def SpatialHash {
 
 	fun RemoveBodyFromCells(var self, idx: I64, minX: I64, maxX: I64, minY: I64, maxY: I64, big: Bool) {
 		if big {
-			var oi = 0
-			let on = self.oversized.Len()
-			for oi < on {
-				if self.oversized[oi] == idx {
-					let lastIdx = on - 1
-					if oi != lastIdx {
-						self.oversized[oi] = self.oversized[lastIdx]
-					}
-					_ = self.oversized.Pop()
-					return
-				}
-				oi += 1
-			}
+			SwapRemoveValue(self.oversized, idx)
 			return
 		}
 		var cy = minY
@@ -308,20 +318,7 @@ def SpatialHash {
 			for cx <= maxX {
 				let bid = self.FindBucket(CellKey(cx, cy))
 				if bid >= 0 {
-					let bucket = self.bucketLists[bid]
-					var bi = 0
-					let bn = bucket.Len()
-					for bi < bn {
-						if bucket[bi] == idx {
-							let lastIdx = bn - 1
-							if bi != lastIdx {
-								bucket[bi] = bucket[lastIdx]
-							}
-							_ = bucket.Pop()
-							break
-						}
-						bi += 1
-					}
+					SwapRemoveValue(self.bucketLists[bid], idx)
 				}
 				cx += 1
 			}
@@ -431,242 +428,5 @@ def SpatialHash {
 		_ = self.rangeMinY.Pop()
 		_ = self.rangeMaxY.Pop()
 		_ = self.bigFlags.Pop()
-	}
-
-	/// Convenience wrapper that computes pairs directly from a `List[Body]`.
-	pub fun FindPairs(var self, bodies: List[Body]) -> List[BroadphasePair] {
-		let n = bodies.Len()
-		let poses = List[vecmath.Vec2].WithCapacity(n)
-		let shapes = List[Shape].WithCapacity(n)
-		var i = 0
-		for i < n {
-			poses.Push(bodies[i].pos)
-			shapes.Push(bodies[i].shape)
-			i += 1
-		}
-		self.FindPairsPacked(poses, shapes)
-	}
-
-	/// Recomputes broadphase candidate pairs for packed body state and returns the reused pair list.
-	///
-	/// Every pair has AABB-overlapping shapes and canonical dense indices `a < b`;
-	/// no pair is emitted twice. Oversized bodies (sprawling many hash cells) are
-	/// tested through a dedicated list instead of exploding the cell table.
-	pub fun FindPairsPacked(var self, poses: List[vecmath.Vec2], shapes: List[Shape]) -> List[BroadphasePair] {
-		// Clear previously touched bucket lists in place to reuse capacity.
-		var ti = 0
-		let tn = self.touched.Len()
-		for ti < tn {
-			let bid = self.touched[ti]
-			self.bucketLists[bid].Clear()
-			self.bucketInTouched[bid] = false
-			ti += 1
-		}
-		self.touched.Clear()
-		self.oversized.Clear()
-		self.pairs.Clear()
-		let pn = poses.Len()
-		let sn = shapes.Len()
-		let n = if pn < sn { pn } else { sn }
-		if n <= 0 {
-			self.minXs.Clear()
-			self.maxXs.Clear()
-			self.minYs.Clear()
-			self.maxYs.Clear()
-			self.rangeMinX.Clear()
-			self.rangeMaxX.Clear()
-			self.rangeMinY.Clear()
-			self.rangeMaxY.Clear()
-			self.bigFlags.Clear()
-			return self.pairs
-		}
-
-		// Ensure per-body SoA storage has exact length n (reusing capacity).
-		for self.minXs.Len() < n {
-			self.minXs.Push(0.0)
-			self.maxXs.Push(0.0)
-			self.minYs.Push(0.0)
-			self.maxYs.Push(0.0)
-			self.rangeMinX.Push(0)
-			self.rangeMaxX.Push(0)
-			self.rangeMinY.Push(0)
-			self.rangeMaxY.Push(0)
-			self.bigFlags.Push(false)
-		}
-		for self.minXs.Len() > n {
-			_ = self.minXs.Pop()
-			_ = self.maxXs.Pop()
-			_ = self.minYs.Pop()
-			_ = self.maxYs.Pop()
-			_ = self.rangeMinX.Pop()
-			_ = self.rangeMaxX.Pop()
-			_ = self.rangeMinY.Pop()
-			_ = self.rangeMaxY.Pop()
-			_ = self.bigFlags.Pop()
-		}
-
-		// Pass 1: inline AABB computation, division-free cell ranges, and bucket insertion.
-		let invCs = self.invCellSize
-		var i = 0
-		for i < n {
-			let p = poses[i]
-			var minX = p.x
-			var maxX = p.x
-			var minY = p.y
-			var maxY = p.y
-			match shapes[i] {
-				.Circle{ radius } => {
-					minX = p.x - radius
-					maxX = p.x + radius
-					minY = p.y - radius
-					maxY = p.y + radius
-				}
-				.Aabb{ halfX; halfY } => {
-					minX = p.x - halfX
-					maxX = p.x + halfX
-					minY = p.y - halfY
-					maxY = p.y + halfY
-				}
-				.Polygon{ verts } => {
-					let vn = verts.Len()
-					if vn > 0 {
-						let first = verts[0]
-						var loX = first.x
-						var hiX = first.x
-						var loY = first.y
-						var hiY = first.y
-						var vi = 1
-						for vi < vn {
-							let v = verts[vi]
-							if v.x < loX {
-								loX = v.x
-							}
-							if v.x > hiX {
-								hiX = v.x
-							}
-							if v.y < loY {
-								loY = v.y
-							}
-							if v.y > hiY {
-								hiY = v.y
-							}
-							vi += 1
-						}
-						minX = p.x + loX
-						maxX = p.x + hiX
-						minY = p.y + loY
-						maxY = p.y + hiY
-					}
-				}
-			}
-			self.minXs[i] = minX
-			self.maxXs[i] = maxX
-			self.minYs[i] = minY
-			self.maxYs[i] = maxY
-			let rMinX = CellCoordInv(minX, invCs)
-			let rMaxX = CellCoordInv(maxX, invCs)
-			let rMinY = CellCoordInv(minY, invCs)
-			let rMaxY = CellCoordInv(maxY, invCs)
-			self.rangeMinX[i] = rMinX
-			self.rangeMaxX[i] = rMaxX
-			self.rangeMinY[i] = rMinY
-			self.rangeMaxY[i] = rMaxY
-			if rMinX == rMaxX && rMinY == rMaxY {
-				self.bigFlags[i] = false
-				self.InsertSingleCell(i, rMinX, rMinY)
-			} else {
-				let big = IsOversizedRange(rMinX, rMaxX, rMinY, rMaxY)
-				self.bigFlags[i] = big
-				self.InsertBodyIntoCells(i, rMinX, rMaxX, rMinY, rMaxY, big)
-			}
-			i += 1
-		}
-
-		// Pass 2: iterate directly over touched buckets (zero hash lookups, zero stamps).
-		// Each bucket contains strictly ascending body indices (inserted in 0..n order).
-		// A pair (a, b) is emitted strictly at its unique canonical intersection cell
-		// (max(a.minX, b.minX), max(a.minY, b.minY)).
-		let touchedCount = self.touched.Len()
-		var bi = 0
-		for bi < touchedCount {
-			let bid = self.touched[bi]
-			let bucket = self.bucketLists[bid]
-			let bn = bucket.Len()
-			if bn >= 2 {
-				let cx = self.bucketCx[bid]
-				let cy = self.bucketCy[bid]
-				var pIdx = 0
-				let lastP = bn - 1
-				for pIdx < lastP {
-					let a = bucket[pIdx]
-					let aMinX = self.minXs[a]
-					let aMaxX = self.maxXs[a]
-					let aMinY = self.minYs[a]
-					let aMaxY = self.maxYs[a]
-					let aRx0 = self.rangeMinX[a]
-					let aRy0 = self.rangeMinY[a]
-					var qIdx = pIdx + 1
-					for qIdx < bn {
-						let b = bucket[qIdx]
-						if aMaxX >= self.minXs[b] && aMinX <= self.maxXs[b] &&
-								aMaxY >= self.minYs[b] && aMinY <= self.maxYs[b] {
-							if (aRx0 == cx || self.rangeMinX[b] == cx) && (aRy0 == cy || self.rangeMinY[b] == cy) {
-								self.pairs.Push(BroadphasePair{ a: a; b: b })
-							}
-						}
-						qIdx += 1
-					}
-					pIdx += 1
-				}
-			}
-			bi += 1
-		}
-
-		// Pass 3: oversized bodies against all bodies; skip duplicate big-big when k < o.
-		var oi = 0
-		let on = self.oversized.Len()
-		for oi < on {
-			let o = self.oversized[oi]
-			let oMinX = self.minXs[o]
-			let oMaxX = self.maxXs[o]
-			let oMinY = self.minYs[o]
-			let oMaxY = self.maxYs[o]
-			var k = 0
-			for k < n {
-				if k != o {
-					if !(self.bigFlags[k] && k < o) {
-						if oMaxX >= self.minXs[k] && oMinX <= self.maxXs[k] &&
-								oMaxY >= self.minYs[k] && oMinY <= self.maxYs[k] {
-							let lo = if o < k { o } else { k }
-							let hi = if o < k { k } else { o }
-							self.pairs.Push(BroadphasePair{ a: lo; b: hi })
-						}
-					}
-				}
-				k += 1
-			}
-			oi += 1
-		}
-		self.pairs
-	}
-
-	/// Returns the pair list produced by the last `FindPairsPacked`/`FindPairs` call.
-	pub fun Pairs(self) -> List[BroadphasePair] {
-		self.pairs
-	}
-
-	/// Number of pairs produced by the last `FindPairsPacked`/`FindPairs` call.
-	pub fun PairCount(self) -> I64 {
-		self.pairs.Len()
-	}
-
-	/// Number of cells occupied during the last `FindPairsPacked` call.
-	pub fun TouchedCellCount(self) -> I64 {
-		self.touched.Len()
-	}
-
-	/// Number of oversized bodies found during the last `FindPairsPacked` call.
-	pub fun OversizedCount(self) -> I64 {
-		self.oversized.Len()
 	}
 }

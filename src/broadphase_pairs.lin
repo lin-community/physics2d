@@ -1,0 +1,299 @@
+//! Batch pair detection and inspection methods for `SpatialHash`.
+//!
+//! Pairs are canonical `(a, b)` dense indices with `a < b`, deduplicated across
+//! shared cells via O(1) canonical-cell intersection tests (zero Pass-2 hash
+//! lookups and zero stamp writes).
+
+import vecmath
+
+@NoGC
+fun PolygonLocalBounds(verts: List[vecmath.Vec2]) -> vecmath.Aabb2 {
+	let vn = verts.Len()
+	if vn <= 0 {
+		return vecmath.Aabb2.New(vecmath.Vec2.Zero(), vecmath.Vec2.Zero())
+	}
+	let first = verts[0]
+	var loX = first.x
+	var hiX = first.x
+	var loY = first.y
+	var hiY = first.y
+	var vi = 1
+	for vi < vn {
+		let v = verts[vi]
+		if v.x < loX {
+			loX = v.x
+		}
+		if v.x > hiX {
+			hiX = v.x
+		}
+		if v.y < loY {
+			loY = v.y
+		}
+		if v.y > hiY {
+			hiY = v.y
+		}
+		vi += 1
+	}
+	vecmath.Aabb2.New(vecmath.Vec2.New(loX, loY), vecmath.Vec2.New(hiX, hiY))
+}
+
+def SpatialHash {
+	fun ResetForPairPass(var self) {
+		let touched = self.touched
+		let bucketLists = self.bucketLists
+		let bucketInTouched = self.bucketInTouched
+		var ti = 0
+		let tn = touched.Len()
+		for ti < tn {
+			let bid = touched[ti]
+			bucketLists[bid].Clear()
+			bucketInTouched[bid] = false
+			ti += 1
+		}
+		touched.Clear()
+		self.oversized.Clear()
+		self.pairs.Clear()
+	}
+
+	fun ClearBodyStorage(var self) {
+		self.minXs.Clear()
+		self.maxXs.Clear()
+		self.minYs.Clear()
+		self.maxYs.Clear()
+		self.rangeMinX.Clear()
+		self.rangeMaxX.Clear()
+		self.rangeMinY.Clear()
+		self.rangeMaxY.Clear()
+		self.bigFlags.Clear()
+	}
+
+	fun ResizeBodyStorage(var self, n: I64) {
+		for self.minXs.Len() < n {
+			self.minXs.Push(0.0)
+			self.maxXs.Push(0.0)
+			self.minYs.Push(0.0)
+			self.maxYs.Push(0.0)
+			self.rangeMinX.Push(0)
+			self.rangeMaxX.Push(0)
+			self.rangeMinY.Push(0)
+			self.rangeMaxY.Push(0)
+			self.bigFlags.Push(false)
+		}
+		for self.minXs.Len() > n {
+			_ = self.minXs.Pop()
+			_ = self.maxXs.Pop()
+			_ = self.minYs.Pop()
+			_ = self.maxYs.Pop()
+			_ = self.rangeMinX.Pop()
+			_ = self.rangeMaxX.Pop()
+			_ = self.rangeMinY.Pop()
+			_ = self.rangeMaxY.Pop()
+			_ = self.bigFlags.Pop()
+		}
+	}
+
+	fun EmitAllBucketPairs(var self) {
+		let touched = self.touched
+		let touchedCount = touched.Len()
+		let bucketLists = self.bucketLists
+		let bucketCx = self.bucketCx
+		let bucketCy = self.bucketCy
+		let minXs = self.minXs
+		let maxXs = self.maxXs
+		let minYs = self.minYs
+		let maxYs = self.maxYs
+		let rangeMinX = self.rangeMinX
+		let rangeMinY = self.rangeMinY
+		let pairs = self.pairs
+		var bi = 0
+		for bi < touchedCount {
+			let bid = touched[bi]
+			bi += 1
+			let bucket = bucketLists[bid]
+			let bn = bucket.Len()
+			if bn < 2 {
+				continue
+			}
+			let cx = bucketCx[bid]
+			let cy = bucketCy[bid]
+			var pIdx = 0
+			let lastP = bn - 1
+			for pIdx < lastP {
+				let a = bucket[pIdx]
+				let aMinX = minXs[a]
+				let aMaxX = maxXs[a]
+				let aMinY = minYs[a]
+				let aMaxY = maxYs[a]
+				let aRx0 = rangeMinX[a]
+				let aRy0 = rangeMinY[a]
+				var qIdx = pIdx + 1
+				for qIdx < bn {
+					let b = bucket[qIdx]
+					if aMaxX >= minXs[b] && aMinX <= maxXs[b] && aMaxY >= minYs[b] &&
+							aMinY <= maxYs[b] && (aRx0 == cx || rangeMinX[b] == cx) &&
+							(aRy0 == cy || rangeMinY[b] == cy) {
+						pairs.Push(BroadphasePair{ a: a; b: b })
+					}
+					qIdx += 1
+				}
+				pIdx += 1
+			}
+		}
+	}
+
+	fun EmitOversizedPairs(var self, n: I64) {
+		let oversized = self.oversized
+		let on = oversized.Len()
+		if on <= 0 {
+			return
+		}
+		let minXs = self.minXs
+		let maxXs = self.maxXs
+		let minYs = self.minYs
+		let maxYs = self.maxYs
+		let bigFlags = self.bigFlags
+		let pairs = self.pairs
+		var oi = 0
+		for oi < on {
+			let o = oversized[oi]
+			let oMinX = minXs[o]
+			let oMaxX = maxXs[o]
+			let oMinY = minYs[o]
+			let oMaxY = maxYs[o]
+			var k = 0
+			for k < n {
+				if k != o && !(bigFlags[k] && k < o) && oMaxX >= minXs[k] &&
+						oMinX <= maxXs[k] && oMaxY >= minYs[k] && oMinY <= maxYs[k] {
+					let lo = if o < k { o } else { k }
+					let hi = if o < k { k } else { o }
+					pairs.Push(BroadphasePair{ a: lo; b: hi })
+				}
+				k += 1
+			}
+			oi += 1
+		}
+	}
+
+	/// Convenience wrapper that computes pairs directly from a `List[Body]`.
+	pub fun FindPairs(var self, bodies: List[Body]) -> List[BroadphasePair] {
+		let n = bodies.Len()
+		let poses = List[vecmath.Vec2].WithCapacity(n)
+		let shapes = List[Shape].WithCapacity(n)
+		var i = 0
+		for i < n {
+			poses.Push(bodies[i].pos)
+			shapes.Push(bodies[i].shape)
+			i += 1
+		}
+		self.FindPairsPacked(poses, shapes)
+	}
+
+	/// Recomputes broadphase candidate pairs for packed body state and returns the reused pair list.
+	///
+	/// Every pair has AABB-overlapping shapes and canonical dense indices `a < b`;
+	/// no pair is emitted twice. Oversized bodies (sprawling many hash cells) are
+	/// tested through a dedicated list instead of exploding the cell table.
+	pub fun FindPairsPacked(var self, poses: List[vecmath.Vec2], shapes: List[Shape]) -> List[BroadphasePair] {
+		self.ResetForPairPass()
+		let pn = poses.Len()
+		let sn = shapes.Len()
+		let n = if pn < sn { pn } else { sn }
+		if n <= 0 {
+			self.ClearBodyStorage()
+			return self.pairs
+		}
+		self.ResizeBodyStorage(n)
+
+		// Pass 1: inline AABB computation, division-free cell ranges, and bucket insertion.
+		let invCs = self.invCellSize
+		let minXs = self.minXs
+		let maxXs = self.maxXs
+		let minYs = self.minYs
+		let maxYs = self.maxYs
+		let rangeMinX = self.rangeMinX
+		let rangeMaxX = self.rangeMaxX
+		let rangeMinY = self.rangeMinY
+		let rangeMaxY = self.rangeMaxY
+		let bigFlags = self.bigFlags
+		var i = 0
+		for i < n {
+			let p = poses[i]
+			var minX = p.x
+			var maxX = p.x
+			var minY = p.y
+			var maxY = p.y
+			match shapes[i] {
+				.Circle{ radius } => {
+					minX = p.x - radius
+					maxX = p.x + radius
+					minY = p.y - radius
+					maxY = p.y + radius
+				}
+				.Aabb{ halfX; halfY } => {
+					minX = p.x - halfX
+					maxX = p.x + halfX
+					minY = p.y - halfY
+					maxY = p.y + halfY
+				}
+				.Polygon{ verts } => {
+					let b = PolygonLocalBounds(verts)
+					minX = p.x + b.min.x
+					maxX = p.x + b.max.x
+					minY = p.y + b.min.y
+					maxY = p.y + b.max.y
+				}
+			}
+			minXs[i] = minX
+			maxXs[i] = maxX
+			minYs[i] = minY
+			maxYs[i] = maxY
+			let rMinX = CellCoordInv(minX, invCs)
+			let rMaxX = CellCoordInv(maxX, invCs)
+			let rMinY = CellCoordInv(minY, invCs)
+			let rMaxY = CellCoordInv(maxY, invCs)
+			rangeMinX[i] = rMinX
+			rangeMaxX[i] = rMaxX
+			rangeMinY[i] = rMinY
+			rangeMaxY[i] = rMaxY
+			if rMinX == rMaxX && rMinY == rMaxY {
+				bigFlags[i] = false
+				self.InsertSingleCell(i, rMinX, rMinY)
+			} else {
+				let big = IsOversizedRange(rMinX, rMaxX, rMinY, rMaxY)
+				bigFlags[i] = big
+				self.InsertBodyIntoCells(i, rMinX, rMaxX, rMinY, rMaxY, big)
+			}
+			i += 1
+		}
+
+		// Pass 2: iterate directly over touched buckets (zero hash lookups, zero stamps).
+		// Each bucket contains strictly ascending body indices (inserted in 0..n order).
+		// A pair (a, b) is emitted strictly at its unique canonical intersection cell
+		// (max(a.minX, b.minX), max(a.minY, b.minY)).
+		self.EmitAllBucketPairs()
+
+		// Pass 3: oversized bodies against all bodies; skip duplicate big-big when k < o.
+		self.EmitOversizedPairs(n)
+		self.pairs
+	}
+
+	/// Returns the pair list produced by the last `FindPairsPacked`/`FindPairs` call.
+	pub fun Pairs(self) -> List[BroadphasePair] {
+		self.pairs
+	}
+
+	/// Number of pairs produced by the last `FindPairsPacked`/`FindPairs` call.
+	pub fun PairCount(self) -> I64 {
+		self.pairs.Len()
+	}
+
+	/// Number of cells occupied during the last `FindPairsPacked` call.
+	pub fun TouchedCellCount(self) -> I64 {
+		self.touched.Len()
+	}
+
+	/// Number of oversized bodies found during the last `FindPairsPacked` call.
+	pub fun OversizedCount(self) -> I64 {
+		self.oversized.Len()
+	}
+}
